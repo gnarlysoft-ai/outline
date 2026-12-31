@@ -1,15 +1,20 @@
-import isEqual from "lodash/isEqual";
+import type { HocuspocusProvider } from "@hocuspocus/provider";
+import { isEqual } from "es-toolkit/compat";
 import { Plugin } from "prosemirror-state";
 import {
   ySyncPlugin,
+  ySyncPluginKey,
   yCursorPlugin,
-  yUndoPlugin,
-  undo,
-  redo,
+  yUndoPluginKey,
 } from "y-prosemirror";
 import * as Y from "yjs";
 import Extension from "@shared/editor/lib/Extension";
-import { isRemoteTransaction } from "@shared/editor/lib/multiplayer";
+import type { MultiplayerOperations } from "@shared/editor/lib/multiplayer";
+import {
+  isRemoteTransaction,
+  multiplayerPluginKey,
+} from "@shared/editor/lib/multiplayer";
+import { EditorStyleHelper } from "@shared/editor/styles/EditorStyleHelper";
 import { Second } from "@shared/utils/time";
 
 type UserAwareness = {
@@ -20,7 +25,19 @@ type UserAwareness = {
   head: object;
 };
 
-export default class Multiplayer extends Extension {
+/**
+ * Options for the Multiplayer extension.
+ */
+type MultiplayerOptions = {
+  /** The local user, used for cursor presence and the persistent user/client mapping. */
+  user: { id: string; color: string };
+  /** The Hocuspocus provider used for awareness and document sync. */
+  provider: HocuspocusProvider;
+  /** The shared Yjs document this editor is bound to. */
+  document: Y.Doc;
+};
+
+export default class Multiplayer extends Extension<MultiplayerOptions> {
   get name() {
     return "multiplayer";
   }
@@ -33,19 +50,20 @@ export default class Multiplayer extends Extension {
     const { user, provider, document: doc } = this.options;
     const type = doc.get("default", Y.XmlFragment);
 
-    // Assign a user to a client ID once they've made a change and then remove the listener
+    // Map the client to the user on the first local change.
     const assignUser = (tr: Y.Transaction) => {
-      const clientIds = Array.from(doc.store.clients.keys());
+      // The first insertion already added the client ID to the current state.
+      if (!tr.local || !tr.changed.size || tr.beforeState.has(doc.clientID)) {
+        return;
+      }
+      doc.off("afterTransaction", assignUser);
 
-      if (
-        tr.local &&
-        tr.changed.size > 0 &&
-        !clientIds.includes(doc.clientID)
-      ) {
+      // Yjs would include writes made here in both the current update and
+      // their own updates. The server only echoes the first copy.
+      doc.once("afterAllTransactions", () => {
         const permanentUserData = new Y.PermanentUserData(doc);
         permanentUserData.setUserMapping(doc, doc.clientID, user.id);
-        doc.off("afterTransaction", assignUser);
-      }
+      });
     };
 
     const userAwarenessCache = new Map<
@@ -92,7 +110,7 @@ export default class Multiplayer extends Extension {
 
       return {
         style: `background-color: ${u.color}${opacity}`,
-        class: "ProseMirror-yjs-selection",
+        class: EditorStyleHelper.multiplayerSelection,
       };
     };
 
@@ -102,25 +120,34 @@ export default class Multiplayer extends Extension {
     // mapping, this avoids stored mappings for clients that never made a change
     doc.on("afterTransaction", assignUser);
 
+    const multiplayer: MultiplayerOperations = {
+      isRemoteTransaction: (tr) => {
+        const meta = tr.getMeta(ySyncPluginKey);
+
+        // This logic seems to be flipped? But it's correct.
+        return !!meta?.isChangeOrigin;
+      },
+      stopCapturing: (state) => {
+        yUndoPluginKey.getState(state)?.undoManager?.stopCapturing();
+      },
+    };
+
     return [
       ySyncPlugin(type),
       yCursorPlugin(provider.awareness, {
         awarenessStateFilter,
         selectionBuilder,
       }),
-      yUndoPlugin(),
+      // Facade plugin that exposes the collaboration operations to shared
+      // code without a static dependency on the collaboration libraries.
       new Plugin({
+        key: multiplayerPluginKey,
+        multiplayer,
         props: {
-          handleScrollToSelection: (view) => isRemoteTransaction(view.state.tr),
+          handleScrollToSelection: (view) =>
+            isRemoteTransaction(view.state.tr, view.state),
         },
       }),
     ];
-  }
-
-  commands() {
-    return {
-      undo: () => undo,
-      redo: () => redo,
-    };
   }
 }

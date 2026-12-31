@@ -1,7 +1,7 @@
-import Router from "koa-router";
+import Router from "@koa/router";
 import type { WhereOptions } from "sequelize";
 import { Transaction } from "sequelize";
-import { QueryNotices } from "@shared/types";
+import { QueryNotices, SubscriptionType } from "@shared/types";
 import subscriptionCreator from "@server/commands/subscriptionCreator";
 import { createContext } from "@server/context";
 import env from "@server/env";
@@ -13,8 +13,9 @@ import { Subscription, Document, User, Collection } from "@server/models";
 import SubscriptionHelper from "@server/models/helpers/SubscriptionHelper";
 import { authorize } from "@server/policies";
 import { presentSubscription } from "@server/presenters";
-import type { APIContext } from "@server/types";
+import type { Context } from "@server/types";
 import { RateLimiterStrategy } from "@server/utils/RateLimiter";
+import { safeEqual } from "@server/utils/crypto";
 import pagination from "../middlewares/pagination";
 import * as T from "./schema";
 
@@ -25,8 +26,8 @@ router.post(
   auth(),
   pagination(),
   validate(T.SubscriptionsListSchema),
-  async (ctx: APIContext<T.SubscriptionsListReq>) => {
-    const { user } = ctx.state.auth;
+  async (ctx: Context<T.SubscriptionsListReq>) => {
+    const { user } = ctx.auth;
     const { event, collectionId, documentId } = ctx.input.body;
 
     const where: WhereOptions<Subscription> = {
@@ -35,21 +36,18 @@ router.post(
     };
 
     if (collectionId) {
-      const collection = await Collection.findByPk(collectionId, {
-        userId: user.id,
-        transaction: ctx.state.transaction,
-      });
+      const collection = await Collection.findByPkWithCtx(ctx, collectionId);
       authorize(user, "read", collection);
 
-      where.collectionId = collectionId;
+      where.collectionId = collection.id;
     } else {
       // documentId will be available here
-      const document = await Document.findByPk(documentId!, {
-        userId: user.id,
+      const document = await Document.findByPkWithCtx(ctx, documentId!, {
+        includeContent: false,
       });
       authorize(user, "read", document);
 
-      where.documentId = documentId;
+      where.documentId = document.id;
     }
 
     const subscriptions = await Subscription.findAll({
@@ -70,8 +68,8 @@ router.post(
   "subscriptions.info",
   auth(),
   validate(T.SubscriptionsInfoSchema),
-  async (ctx: APIContext<T.SubscriptionsInfoReq>) => {
-    const { user } = ctx.state.auth;
+  async (ctx: Context<T.SubscriptionsInfoReq>) => {
+    const { user } = ctx.auth;
     const { event, collectionId, documentId } = ctx.input.body;
 
     const where: WhereOptions<Subscription> = {
@@ -80,20 +78,18 @@ router.post(
     };
 
     if (collectionId) {
-      const collection = await Collection.findByPk(collectionId, {
-        userId: user.id,
-      });
+      const collection = await Collection.findByPkWithCtx(ctx, collectionId);
       authorize(user, "read", collection);
 
-      where.collectionId = collectionId;
+      where.collectionId = collection.id;
     } else {
       // documentId will be available here
-      const document = await Document.findByPk(documentId!, {
-        userId: user.id,
+      const document = await Document.findByPkWithCtx(ctx, documentId!, {
+        includeContent: false,
       });
       authorize(user, "read", document);
 
-      where.documentId = documentId;
+      where.documentId = document.id;
     }
 
     // There can be only one subscription with these props.
@@ -114,32 +110,33 @@ router.post(
 
 router.post(
   "subscriptions.create",
+  rateLimiter(RateLimiterStrategy.TwentyFivePerMinute),
   auth(),
   validate(T.SubscriptionsCreateSchema),
   transaction(),
-  async (ctx: APIContext<T.SubscriptionsCreateReq>) => {
-    const { user } = ctx.state.auth;
+  async (ctx: Context<T.SubscriptionsCreateReq>) => {
+    const { user } = ctx.auth;
     const { event, collectionId, documentId } = ctx.input.body;
 
-    if (collectionId) {
-      const collection = await Collection.findByPk(collectionId, {
-        userId: user.id,
-      });
+    let document: Document | null = null;
+    let collection: Collection | null = null;
 
-      authorize(user, "subscribe", collection);
-    } else {
-      // documentId will be available here
-      const document = await Document.findByPk(documentId!, {
-        userId: user.id,
-      });
+    if (documentId) {
+      document = await Document.findByPkWithCtx(ctx, documentId);
 
       authorize(user, "subscribe", document);
     }
 
+    if (collectionId) {
+      collection = await Collection.findByPkWithCtx(ctx, collectionId);
+
+      authorize(user, "subscribe", collection);
+    }
+
     const subscription = await subscriptionCreator({
       ctx,
-      documentId,
-      collectionId,
+      documentId: document?.id,
+      collectionId: collection?.id,
       event,
     });
 
@@ -154,9 +151,9 @@ router.get(
   validate(T.SubscriptionsDeleteTokenSchema),
   rateLimiter(RateLimiterStrategy.FivePerMinute),
   transaction(),
-  async (ctx: APIContext<T.SubscriptionsDeleteTokenReq>) => {
-    const { transaction } = ctx.state;
-    const { follow, userId, documentId, token } = ctx.input.query;
+  async (ctx: Context<T.SubscriptionsDeleteTokenReq>) => {
+    const { transaction } = ctx;
+    const { follow, userId, documentId, collectionId, token } = ctx.input.query;
 
     // The link in the email does not include the follow query param, this
     // is to help prevent anti-virus, and email clients from pre-fetching the link
@@ -164,75 +161,69 @@ router.get(
       return ctx.redirectOnClient(ctx.request.href + "&follow=true");
     }
 
+    const modelId = documentId ?? collectionId ?? "";
+    const target = documentId ? { documentId } : { collectionId: modelId };
     const unsubscribeToken = SubscriptionHelper.unsubscribeToken(
       userId,
-      documentId
+      modelId
     );
 
-    if (unsubscribeToken !== token) {
+    if (!safeEqual(unsubscribeToken, token)) {
       ctx.redirect(`${env.URL}?notice=invalid-auth`);
       return;
     }
 
-    const [documentSubscription, document, user] = await Promise.all([
-      Subscription.findOne({
-        where: {
-          userId,
-          documentId,
-        },
-        lock: Transaction.LOCK.UPDATE,
-        transaction,
-      }),
-      Document.unscoped().findOne({
-        attributes: ["collectionId"],
-        where: {
-          id: documentId,
-        },
-        paranoid: false,
-        transaction,
-      }),
-      User.scope("withTeam").findByPk(userId, {
-        rejectOnEmpty: true,
-        transaction,
-      }),
-    ]);
-
-    const context = createContext({
-      user,
-      ip: ctx.request.ip,
+    const user = await User.scope("withTeam").findByPk(userId, {
+      rejectOnEmpty: true,
       transaction,
     });
 
-    const collectionSubscription = document?.collectionId
-      ? await Subscription.findOne({
-          where: {
-            userId,
-            collectionId: document.collectionId,
-          },
-          lock: Transaction.LOCK.UPDATE,
+    // Always record a fresh opt-out, also when no active subscription exists.
+    const subscription = await Subscription.findOne({
+      where: {
+        userId,
+        ...target,
+        event: SubscriptionType.Document,
+      },
+      paranoid: false,
+      lock: Transaction.LOCK.UPDATE,
+      transaction,
+    });
+
+    if (!subscription) {
+      await Subscription.create(
+        {
+          userId,
+          ...target,
+          event: SubscriptionType.Document,
+          deletedAt: new Date(),
+        },
+        { transaction }
+      );
+    } else if (subscription.deletedAt) {
+      await Subscription.update(
+        { deletedAt: new Date() },
+        {
+          where: { id: subscription.id },
+          paranoid: false,
+          transaction,
+        }
+      );
+    } else {
+      authorize(user, "delete", subscription);
+      await subscription.destroyWithCtx(
+        createContext({
+          user,
+          ip: ctx.request.ip,
           transaction,
         })
-      : undefined;
-
-    if (collectionSubscription) {
-      authorize(user, "delete", collectionSubscription);
-      await collectionSubscription.destroyWithCtx(context);
+      );
     }
 
-    if (documentSubscription) {
-      authorize(user, "delete", documentSubscription);
-      await documentSubscription.destroyWithCtx(context);
-    }
-
-    ctx.redirect(
-      `${user.team.url}/home?notice=${
-        collectionSubscription
-          ? QueryNotices.UnsubscribeCollection
-          : documentSubscription
-            ? QueryNotices.UnsubscribeDocument
-            : ""
-      }`
-    );
+    const notice = documentId
+      ? QueryNotices.UnsubscribeDocument
+      : QueryNotices.UnsubscribeCollection;
+    ctx.redirect(`${user.team.url}/home?notice=${notice}`);
   }
 );
 
@@ -241,9 +232,9 @@ router.post(
   auth(),
   validate(T.SubscriptionsDeleteSchema),
   transaction(),
-  async (ctx: APIContext<T.SubscriptionsDeleteReq>) => {
-    const { transaction } = ctx.state;
-    const { user } = ctx.state.auth;
+  async (ctx: Context<T.SubscriptionsDeleteReq>) => {
+    const { transaction } = ctx;
+    const { user } = ctx.auth;
     const { id } = ctx.input.body;
 
     const subscription = await Subscription.findByPk(id, {

@@ -1,6 +1,7 @@
-import type { Token } from "markdown-it";
+import { t } from "i18next";
+import type Token from "markdown-it/lib/token.mjs";
 import { InputRule } from "prosemirror-inputrules";
-import type { MarkdownSerializerState } from "prosemirror-markdown";
+import type { MarkdownSerializerState } from "../lib/markdown/serializer";
 import type {
   Attrs,
   MarkSpec,
@@ -11,7 +12,6 @@ import type {
 import type { Command, EditorState } from "prosemirror-state";
 import { Plugin, TextSelection } from "prosemirror-state";
 import type { EditorView } from "prosemirror-view";
-import { toast } from "sonner";
 import { isUrl, sanitizeUrl } from "../../utils/urls";
 import { getMarkRange } from "../queries/getMarkRange";
 import Mark from "./Mark";
@@ -23,6 +23,7 @@ import {
   toggleLink,
 } from "../commands/link";
 import { isInCode } from "../queries/isInCode";
+import { getEventTargetElement } from "../lib/eventTarget";
 
 const LINK_INPUT_REGEX = /\[([^[]+)]\((\S+)\)$/;
 
@@ -53,7 +54,18 @@ function isPlainURL(
   return !link.isInSet(next.marks);
 }
 
-export default class Link extends Mark {
+/**
+ * Options for the Link mark.
+ */
+type LinkOptions = {
+  /** Callback invoked when the user clicks any link in the document. */
+  onClickLink?: (
+    href: string,
+    event?: MouseEvent | React.MouseEvent<HTMLButtonElement>
+  ) => void;
+};
+
+export default class Link extends Mark<LinkOptions> {
   get name() {
     return "link";
   }
@@ -114,7 +126,10 @@ export default class Link extends Mark {
 
   keys(): Record<string, Command> {
     return {
-      "Mod-Enter": openLink(this.options.onClickLink, this.options.dictionary),
+      "Mod-Enter": openLink(
+        this.options.onClickLink,
+        this.editor.props.onNotice
+      ),
     };
   }
 
@@ -124,12 +139,38 @@ export default class Link extends Mark {
       addLink,
       updateLink,
       openLink: (): Command =>
-        openLink(this.options.onClickLink, this.options.dictionary),
+        openLink(this.options.onClickLink, this.editor.props.onNotice),
       removeLink,
     };
   }
 
   get plugins() {
+    /**
+     * Returns the anchor element for a mouse event on a link, or undefined if
+     * the event does not target a navigable link.
+     */
+    const getLinkTarget = (event: MouseEvent) => {
+      if (event.button !== 0 && event.button !== 1) {
+        return undefined;
+      }
+
+      // SVG anchors, such as those inside Mermaid diagrams, are handled by
+      // their own extension and have a non-string href.
+      const target = getEventTargetElement(event)?.closest("a");
+      if (!(target instanceof HTMLAnchorElement)) {
+        return undefined;
+      }
+
+      if (
+        target.getAttribute("role") === "button" ||
+        target.matches(".component-attachment *")
+      ) {
+        return undefined;
+      }
+
+      return target;
+    };
+
     const handleClick = (view: EditorView, pos: number) => {
       const { doc, tr } = view.state;
       const range = getMarkRange(
@@ -170,56 +211,25 @@ export default class Link extends Mark {
             return false;
           },
           mousedown: (view: EditorView, event: MouseEvent) => {
-            const target = (event.target as HTMLElement)?.closest("a");
-            if (
-              !(target instanceof HTMLAnchorElement) ||
-              (event.button !== 0 && event.button !== 1)
-            ) {
+            const target = getLinkTarget(event);
+            if (!target || !view.editable) {
               return false;
             }
 
-            if (
-              target.role === "button" ||
-              target.matches(".component-attachment *")
-            ) {
+            // A linked image is selected by ProseMirror and handled by its
+            // node view while editing.
+            if (event.target instanceof HTMLImageElement) {
               return false;
             }
 
-            // If an image is selected in write mode, disallow navigation to its href
-            const selectedDOMNode = view.nodeDOM(view.state.selection.from);
-            if (
-              view.editable &&
-              selectedDOMNode &&
-              selectedDOMNode instanceof HTMLSpanElement &&
-              selectedDOMNode.classList.contains("component-image") &&
-              event.target instanceof HTMLImageElement &&
-              selectedDOMNode.contains(event.target)
-            ) {
-              return false;
-            }
-
-            // clicking a link while editing should show the link toolbar,
-            // clicking in read-only will navigate
-            if (!view.editable || (view.editable && !view.hasFocus())) {
-              const href =
-                target.href ||
-                (target.parentNode instanceof HTMLAnchorElement
-                  ? target.parentNode.href
-                  : "");
-
-              try {
-                if (this.options.onClickLink && href) {
-                  event.stopPropagation();
-                  event.preventDefault();
-                  this.options.onClickLink(sanitizeUrl(href), event);
-                }
-              } catch (_err) {
-                toast.error(this.options.dictionary.openLinkError);
-              }
-
+            // Clicking a link while editing but unfocused must not move focus
+            // into the editor, the click handler will navigate instead.
+            if (!view.hasFocus()) {
+              event.preventDefault();
               return true;
             }
 
+            // Clicking a link while editing selects it to show the toolbar.
             const result = view.posAtCoords({
               left: event.clientX,
               top: event.clientY,
@@ -232,31 +242,50 @@ export default class Link extends Mark {
 
             return false;
           },
-          click: (_view: EditorView, event: MouseEvent) => {
-            if (
-              !(event.target instanceof HTMLAnchorElement) ||
-              (event.button !== 0 && event.button !== 1)
-            ) {
+          click: (view: EditorView, event: MouseEvent) => {
+            const target = getLinkTarget(event);
+            if (!target) {
               return false;
             }
 
-            if (
-              event.target.role === "button" ||
-              event.target.matches(".component-attachment *")
-            ) {
+            // A linked image opens the lightbox rather than navigating while
+            // editing, the node view handles the click.
+            if (view.editable && event.target instanceof HTMLImageElement) {
+              event.preventDefault();
               return false;
             }
 
-            // Prevent all default click behavior of links, see mousedown above
-            // for custom link handling.
-            if (this.options.onClickLink) {
+            if (view.editable && view.hasFocus()) {
+              // Links are not followed while editing.
               event.stopPropagation();
               event.preventDefault();
+              return false;
             }
 
-            return false;
+            const href = sanitizeUrl(target.href);
+            if (!this.options.onClickLink || !href) {
+              return false;
+            }
+
+            event.stopPropagation();
+            event.preventDefault();
+
+            try {
+              this.options.onClickLink(href, event);
+            } catch (_err) {
+              this.editor.props.onNotice?.(
+                t("Sorry, that type of link is not supported"),
+                "error"
+              );
+            }
+
+            return true;
           },
           keydown: (view: EditorView, event: KeyboardEvent) => {
+            if (!view.editable) {
+              return false;
+            }
+
             if (event.key !== " " && event.key !== "Enter") {
               return false;
             }
@@ -332,23 +361,28 @@ export default class Link extends Mark {
   toMarkdown() {
     return {
       open: (
-        _state: MarkdownSerializerState,
+        state: MarkdownSerializerState,
         mark: ProsemirrorMark,
         parent: Node,
         index: number
-      ) => (isPlainURL(mark, parent, index, 1) ? "<" : "["),
+      ) => {
+        state.inAutolink = isPlainURL(mark, parent, index, 1);
+        return state.inAutolink ? "<" : "[";
+      },
       close: (
         state: MarkdownSerializerState,
         mark: ProsemirrorMark,
         parent: Node,
         index: number
-      ) =>
-        isPlainURL(mark, parent, index, -1)
+      ) => {
+        state.inAutolink = false;
+        return isPlainURL(mark, parent, index, -1)
           ? ">"
           : "](" +
-            state.esc(mark.attrs.href) +
-            (mark.attrs.title ? " " + quote(mark.attrs.title) : "") +
-            ")",
+              state.esc(mark.attrs.href, false) +
+              (mark.attrs.title ? " " + quote(mark.attrs.title) : "") +
+              ")";
+      },
     };
   }
 

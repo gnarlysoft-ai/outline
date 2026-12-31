@@ -1,4 +1,4 @@
-import { action, observable } from "mobx";
+import { action, makeObservable, observable } from "mobx";
 import { observer } from "mobx-react";
 import type { Node } from "prosemirror-model";
 import type { Command, EditorState } from "prosemirror-state";
@@ -20,6 +20,11 @@ interface ExcalidrawSession {
  * widget when a session is active.
  */
 export default class ExcalidrawEditor extends Extension {
+  constructor(options: Record<string, unknown> = {}) {
+    super(options);
+    makeObservable(this);
+  }
+
   get name() {
     return "excalidrawEditor";
   }
@@ -51,9 +56,7 @@ export default class ExcalidrawEditor extends Extension {
    * @param state - the editor state.
    * @returns the selected excalidraw node or undefined.
    */
-  private getSelectedExcalidrawNode(
-    state: EditorState
-  ) {
+  private getSelectedExcalidrawNode(state: EditorState) {
     if (state.selection instanceof NodeSelection) {
       const node = state.selection.node;
       if (node.type.name === "excalidraw") {
@@ -131,10 +134,7 @@ export default class ExcalidrawEditor extends Extension {
   ): NodeWithPos | undefined {
     let foundNode: NodeWithPos | undefined;
     state.doc.descendants((node, pos) => {
-      if (
-        node.type.name === "excalidraw" &&
-        node.attrs.id === id
-      ) {
+      if (node.type.name === "excalidraw" && node.attrs.id === id) {
         foundNode = { node, pos };
         return false;
       }

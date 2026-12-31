@@ -1,30 +1,42 @@
 ARG APP_PATH=/opt/outline
 
 # ── Build from source ────────────────────────────────────────────────
-FROM node:22.21.0-slim AS builder
+# The build output is plain JavaScript, so it is made on the machine's own
+# platform. Only the packages below are installed for the target platform.
+FROM --platform=$BUILDPLATFORM node:26.15.1 AS builder
 
 ARG APP_PATH
 WORKDIR $APP_PATH
-
-RUN apt-get update && \
-    apt-get install -y python3 make g++ && \
-    rm -rf /var/lib/apt/lists/* && \
-    corepack enable
+RUN npm install -g corepack && corepack enable
 
 COPY package.json yarn.lock .yarnrc.yml ./
+COPY patches ./patches
 RUN yarn install --immutable
 
 COPY . .
 RUN yarn build
 
+# ── Production packages ──────────────────────────────────────────────
+FROM node:26.15.1 AS deps
+
+ARG APP_PATH
+WORKDIR $APP_PATH
+RUN npm install -g corepack && corepack enable
+
+COPY package.json yarn.lock .yarnrc.yml ./
+COPY patches ./patches
+RUN yarn workspaces focus --production
+
 # ── Production runtime ───────────────────────────────────────────────
-FROM node:22.21.0-slim AS runner
+FROM node:26.15.1-slim AS runner
 
 LABEL org.opencontainers.image.source="https://github.com/gnarlysoft-ai/outline"
 
 ARG APP_PATH
 WORKDIR $APP_PATH
 ENV NODE_ENV=production
+# Same as upstream: keeps memory use down in multi-threaded Node.js processes
+ENV MALLOC_ARENA_MAX=2
 
 RUN addgroup --gid 1001 nodejs && \
     adduser --uid 1001 --ingroup nodejs nodejs && \
@@ -36,7 +48,7 @@ COPY --from=builder --chown=nodejs:nodejs $APP_PATH/build ./build
 COPY --from=builder --chown=nodejs:nodejs $APP_PATH/server ./server
 COPY --from=builder --chown=nodejs:nodejs $APP_PATH/public ./public
 COPY --from=builder --chown=nodejs:nodejs $APP_PATH/.sequelizerc ./.sequelizerc
-COPY --from=builder --chown=nodejs:nodejs $APP_PATH/node_modules ./node_modules
+COPY --from=deps --chown=nodejs:nodejs $APP_PATH/node_modules ./node_modules
 COPY --from=builder --chown=nodejs:nodejs $APP_PATH/package.json ./package.json
 
 RUN apt-get update && \

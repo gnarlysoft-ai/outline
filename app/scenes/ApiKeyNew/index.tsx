@@ -1,10 +1,13 @@
 import { endOfDay } from "date-fns";
 import * as React from "react";
+import { useForm, useWatch } from "react-hook-form";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
 import styled from "styled-components";
+import { errToString } from "@shared/utils/error";
 import { ApiKeyValidation } from "@shared/validations";
 import Button from "~/components/Button";
+import ExpiryDatePicker from "~/components/ExpiryDatePicker";
 import Flex from "~/components/Flex";
 import Input from "~/components/Input";
 import type { Option } from "~/components/InputSelect";
@@ -13,32 +16,44 @@ import Text from "~/components/Text";
 import useStores from "~/hooks/useStores";
 import useUserLocale from "~/hooks/useUserLocale";
 import { dateToExpiry } from "~/utils/date";
-import "react-day-picker/dist/style.css";
-import ExpiryDatePicker from "./components/ExpiryDatePicker";
 import { ExpiryType, ExpiryValues, calculateExpiryDate } from "./utils";
 
 type Props = {
   onSubmit: () => void;
 };
 
+interface FormData {
+  name: string;
+  scope: string;
+  expiryType: ExpiryType;
+  expiresAt?: Date;
+}
+
 function ApiKeyNew({ onSubmit }: Props) {
-  const [name, setName] = React.useState("");
-  const [scope, setScope] = React.useState("");
-  const [expiryType, setExpiryType] = React.useState<ExpiryType>(
-    ExpiryType.Month
-  );
-  const currentDate = React.useRef<Date>(new Date());
-  const [expiresAt, setExpiresAt] = React.useState<Date | undefined>(() =>
-    calculateExpiryDate(currentDate.current, expiryType)
-  );
-  const [isSaving, setIsSaving] = React.useState(false);
+  const [currentDate] = React.useState(() => new Date());
+  const { register, handleSubmit, formState, setValue, control } =
+    useForm<FormData>({
+      mode: "all",
+      defaultValues: {
+        name: "",
+        scope: "",
+        expiryType: ExpiryType.Month,
+        expiresAt: calculateExpiryDate(currentDate, ExpiryType.Month),
+      },
+    });
+  const [expiryType, expiresAt] = useWatch({
+    control,
+    name: ["expiryType", "expiresAt"],
+  });
 
   const { apiKeys } = useStores();
   const { t } = useTranslation();
   const userLocale = useUserLocale();
 
   const submitDisabled =
-    isSaving || !name || (!expiresAt && expiryType !== ExpiryType.NoExpiration);
+    formState.isSubmitting ||
+    !formState.isValid ||
+    (!expiresAt && expiryType !== ExpiryType.NoExpiration);
 
   const expiryOptions = React.useMemo<Option[]>(
     () =>
@@ -50,34 +65,31 @@ function ApiKeyNew({ onSubmit }: Props) {
     []
   );
 
-  const handleNameChange = React.useCallback((event) => {
-    setName(event.target.value);
-  }, []);
+  const handleExpiryTypeChange = React.useCallback(
+    (value: string) => {
+      const expiry = value as ExpiryType;
+      setValue("expiryType", expiry);
+      setValue("expiresAt", calculateExpiryDate(currentDate, expiry));
+    },
+    [currentDate, setValue]
+  );
 
-  const handleScopeChange = React.useCallback((event) => {
-    setScope(event.target.value);
-  }, []);
+  const handleSelectCustomDate = React.useCallback(
+    (date: Date) => {
+      setValue("expiresAt", endOfDay(date));
+    },
+    [setValue]
+  );
 
-  const handleExpiryTypeChange = React.useCallback((value: string) => {
-    const expiry = value as ExpiryType;
-    setExpiryType(expiry);
-    setExpiresAt(calculateExpiryDate(currentDate.current, expiry));
-  }, []);
-
-  const handleSelectCustomDate = React.useCallback((date: Date) => {
-    setExpiresAt(endOfDay(date));
-  }, []);
-
-  const handleSubmit = React.useCallback(
-    async (ev: React.SyntheticEvent) => {
-      ev.preventDefault();
-      setIsSaving(true);
-
+  const handleFormSubmit = React.useCallback(
+    async (data: FormData) => {
       try {
         await apiKeys.create({
-          name,
-          expiresAt: expiresAt?.toISOString(),
-          scope: scope ? scope.split(" ") : undefined,
+          name: data.name,
+          expiresAt: data.expiresAt?.toISOString(),
+          scope: data.scope
+            ? data.scope.split(/[\s,]+/).filter(Boolean)
+            : undefined,
         });
         toast.success(
           t(
@@ -86,23 +98,20 @@ function ApiKeyNew({ onSubmit }: Props) {
         );
         onSubmit();
       } catch (err) {
-        toast.error(err.message);
-      } finally {
-        setIsSaving(false);
+        toast.error(errToString(err));
       }
     },
-    [t, name, scope, expiresAt, onSubmit, apiKeys]
+    [t, onSubmit, apiKeys]
   );
 
   return (
-    <form onSubmit={handleSubmit}>
+    <form onSubmit={handleSubmit(handleFormSubmit)}>
       <Flex column>
         <Input
           type="text"
           label={t("Name")}
           placeholder={t("Development")}
-          onChange={handleNameChange}
-          value={name}
+          {...register("name", { required: true })}
           minLength={ApiKeyValidation.minNameLength}
           maxLength={ApiKeyValidation.maxNameLength}
           required
@@ -113,17 +122,15 @@ function ApiKeyNew({ onSubmit }: Props) {
           type="text"
           label={t("Scopes")}
           placeholder="documents.info"
-          onChange={handleScopeChange}
-          value={scope}
+          {...register("scope")}
           flex
         />
         <Text type="secondary" size="small" as="p">
           {t(
-            "Space-separated scopes restrict the access of this API key to specific parts of the API. Leave blank for full access"
+            "Space-separated scopes restrict the access of this API key to specific parts of the API. Leave blank for full access."
           )}
-          .
         </Text>
-        <Flex align="center" gap={16}>
+        <Flex align="center" gap={8}>
           <StyledExpirySelect
             options={expiryOptions}
             value={expiryType}
@@ -131,7 +138,7 @@ function ApiKeyNew({ onSubmit }: Props) {
             label={t("Expiration")}
           />
           {expiryType === ExpiryType.Custom ? (
-            <ExpiryDatePicker
+            <StyledExpiryDatePicker
               selectedDate={expiresAt}
               onSelect={handleSelectCustomDate}
             />
@@ -146,7 +153,7 @@ function ApiKeyNew({ onSubmit }: Props) {
       </Flex>
       <Flex justify="flex-end">
         <Button type="submit" disabled={submitDisabled}>
-          {isSaving ? `${t("Creating")}…` : t("Create")}
+          {formState.isSubmitting ? `${t("Creating")}…` : t("Create")}
         </Button>
       </Flex>
     </form>
@@ -156,6 +163,10 @@ function ApiKeyNew({ onSubmit }: Props) {
 const StyledExpirySelect = styled(InputSelect)`
   width: 150px !important;
   margin-bottom: 16px;
+`;
+
+const StyledExpiryDatePicker = styled(ExpiryDatePicker)`
+  margin-top: 12px;
 `;
 
 const StyledExpiryText = styled(Text)`

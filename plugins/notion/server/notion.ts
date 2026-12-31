@@ -6,6 +6,7 @@ import {
   isFullPageOrDatabase,
   isFullUser,
   RequestTimeoutError,
+  UnknownHTTPResponseError,
 } from "@notionhq/client";
 import type {
   BlockObjectResponse,
@@ -15,10 +16,11 @@ import type {
 } from "@notionhq/client/build/src/api-endpoints";
 import { RateLimit } from "async-sema";
 import emojiRegex from "emoji-regex";
-import compact from "lodash/compact";
-import truncate from "lodash/truncate";
+import { compact, truncate } from "es-toolkit/compat";
+import { Headers } from "node-fetch";
 import { z } from "zod";
-import { Second } from "@shared/utils/time";
+import { Minute, Second } from "@shared/utils/time";
+import { sleep } from "@shared/utils/timers";
 import { isUrl } from "@shared/utils/urls";
 import { CollectionValidation, DocumentValidation } from "@shared/validations";
 import Logger from "@server/logging/Logger";
@@ -61,7 +63,11 @@ export class NotionClient {
   private limiter: ReturnType<typeof RateLimit>;
   private pageSize = 100;
   private maxRetries = 3;
+  private maxRateLimitRetries = 8;
+  private maxServerErrorRetries = 8;
   private retryDelay = 1000;
+  private maxRateLimitDelay = Minute.ms;
+  private pausedUntil = 0;
   private skipChildrenForBlock = [
     "unsupported",
     "child_page",
@@ -95,11 +101,12 @@ export class NotionClient {
    */
   private async fetchWithRetry<T>(apiCall: () => Promise<T>): Promise<T> {
     let retries = 0;
+    let rateLimitRetries = 0;
+    let serverErrorRetries = 0;
 
-    // oxlint-disable-next-line no-constant-condition
     while (true) {
       try {
-        await this.limiter();
+        await this.acquire();
         return await apiCall();
       } catch (error) {
         // Check if this is a timeout and try again
@@ -127,16 +134,44 @@ export class NotionClient {
           error instanceof APIResponseError &&
           error.code === APIErrorCode.RateLimited
         ) {
-          if (retries < this.maxRetries) {
-            retries++;
-            const headers = error.headers as Record<string, string>;
-            const retryAfter = headers["Retry-After"]
-              ? parseInt(headers["Retry-After"], 10) * 1000 // Convert seconds to milliseconds
-              : undefined;
-            const delay = retryAfter ?? this.retryDelay * retries;
+          const delay =
+            this.getRetryAfter(error) ??
+            Math.min(
+              this.retryDelay * 2 ** rateLimitRetries,
+              this.maxRateLimitDelay
+            );
+
+          // Pause all requests from this client, not only this one.
+          this.pausedUntil = Math.max(this.pausedUntil, Date.now() + delay);
+
+          if (rateLimitRetries < this.maxRateLimitRetries) {
+            rateLimitRetries++;
             Logger.info(
               "task",
-              `Notion API rate limit hit, retrying in ${delay}ms (retry ${retries}/${this.maxRetries})`
+              `Notion API rate limit hit, retrying in ${delay}ms (retry ${rateLimitRetries}/${this.maxRateLimitRetries})`
+            );
+            continue;
+          }
+
+          Logger.warn(
+            `Notion API rate limit exceeded after ${this.maxRateLimitRetries} retries`,
+            { error: error.message }
+          );
+        }
+
+        // Check if this is a server-side error (5xx) — Notion's API can be
+        // unreliable, so retry these for longer with exponential backoff.
+        if (
+          (error instanceof APIResponseError ||
+            error instanceof UnknownHTTPResponseError) &&
+          error.status >= 500
+        ) {
+          if (serverErrorRetries < this.maxServerErrorRetries) {
+            serverErrorRetries++;
+            const delay = this.retryDelay * 2 ** (serverErrorRetries - 1);
+            Logger.info(
+              "task",
+              `Notion API returned ${error.status}, retrying in ${delay}ms (retry ${serverErrorRetries}/${this.maxServerErrorRetries})`
             );
 
             // Wait before retrying
@@ -145,7 +180,7 @@ export class NotionClient {
           }
 
           Logger.warn(
-            `Notion API rate limit exceeded after ${this.maxRetries} retries`,
+            `Notion API returned ${error.status} after ${this.maxServerErrorRetries} retries`,
             { error: error.message }
           );
         }
@@ -154,6 +189,39 @@ export class NotionClient {
         throw error;
       }
     }
+  }
+
+  /**
+   * Waits for a slot from the rate limiter and for any rate limit pause to end.
+   *
+   * @returns a promise that resolves when a request can be sent.
+   */
+  private async acquire() {
+    while (true) {
+      if (Date.now() < this.pausedUntil) {
+        await sleep(this.pausedUntil - Date.now());
+      }
+      await this.limiter();
+
+      // A pause can start while this request waits in the limiter queue.
+      if (Date.now() >= this.pausedUntil) {
+        return;
+      }
+    }
+  }
+
+  /**
+   * Reads the Retry-After header from a rate limit error.
+   *
+   * @param error the error returned by the Notion API.
+   * @returns the delay in milliseconds, or undefined if the header is missing.
+   */
+  private getRetryAfter(error: APIResponseError) {
+    if (!(error.headers instanceof Headers)) {
+      return undefined;
+    }
+    const seconds = parseInt(error.headers.get("retry-after") ?? "", 10);
+    return Number.isFinite(seconds) ? seconds * Second.ms : undefined;
   }
 
   static async oauthAccess(code: string) {
@@ -289,17 +357,37 @@ export class NotionClient {
 
     let cursor: string | undefined;
     let hasMore = true;
+    let filterProperties: string[] | undefined = ["title"];
 
     try {
       while (hasMore) {
-        const response = await this.fetchWithRetry(() =>
-          this.client.databases.query({
-            database_id: databaseId,
-            filter_properties: ["title"],
-            start_cursor: cursor,
-            page_size: this.pageSize,
-          })
-        );
+        let response;
+        try {
+          response = await this.fetchWithRetry(() =>
+            this.client.databases.query({
+              database_id: databaseId,
+              filter_properties: filterProperties,
+              start_cursor: cursor,
+              page_size: this.pageSize,
+            })
+          );
+        } catch (error) {
+          // Notion rejects the title filter for some data sources, so query
+          // again with all properties instead of failing the import.
+          if (
+            filterProperties &&
+            error instanceof APIResponseError &&
+            error.code === APIErrorCode.ValidationError &&
+            error.message.includes("filter_properties")
+          ) {
+            Logger.warn(
+              `Notion rejected filter_properties for database ${databaseId}, retrying without it`
+            );
+            filterProperties = undefined;
+            continue;
+          }
+          throw error;
+        }
 
         const pagesFromRes = compact(
           response.results.map<Page | undefined>((item) => {

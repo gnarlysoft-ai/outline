@@ -2,11 +2,15 @@ import * as React from "react";
 import styled from "styled-components";
 import type { EmbedDescriptor } from "../embeds";
 import { getMatchingEmbed } from "../lib/embeds";
+import { isAspectRatioLocked } from "../queries/isAspectRatioLocked";
 import type { ComponentProps } from "../types";
 import DisabledEmbed from "./DisabledEmbed";
 import Frame from "./Frame";
-import { ResizeBottom, ResizeLeft, ResizeRight } from "./ResizeHandle";
+import { ResizeHandles, ResizeLeft, ResizeRight } from "./ResizeHandle";
 import useDragResize from "./hooks/useDragResize";
+
+/** The height of an embed that has not been resized. */
+export const embedDefaultHeight = 400;
 
 type Props = ComponentProps & {
   embeds: EmbedDescriptor[];
@@ -16,118 +20,111 @@ type Props = ComponentProps & {
 };
 
 const Embed = (props: Props) => {
-  const ref = React.useRef<HTMLIFrameElement>(null);
+  const ref = React.useRef<HTMLDivElement>(null);
   const { node, isEditable, embedsDisabled, onChangeSize } = props;
   const naturalWidth = 0;
-  const naturalHeight = 400;
+  const naturalHeight = embedDefaultHeight;
   const isResizable = !!onChangeSize && !embedsDisabled;
 
-  const { width, height, setSize, handlePointerDown, dragging } = useDragResize(
-    {
+  const { width, height, handlePointerDown, handleDoubleClick, dragging } =
+    useDragResize({
       width: node.attrs.width ?? naturalWidth,
       height: node.attrs.height ?? naturalHeight,
       naturalWidth,
       naturalHeight,
-      gridSnap: 5,
+      isLocked: isAspectRatioLocked(node),
       onChangeSize,
       ref,
-    }
-  );
-
-  React.useEffect(() => {
-    if (node.attrs.height && node.attrs.height !== height) {
-      setSize({
-        width: node.attrs.width,
-        height: node.attrs.height,
-      });
-    }
-  }, [node.attrs.height]);
+    });
 
   const style: React.CSSProperties = {
-    width: width || "100%",
-    height: height || 400,
-    maxWidth: "100%",
+    width: "100%",
+    height: height || embedDefaultHeight,
     pointerEvents: dragging ? "none" : "all",
   };
 
+  // The wrapper takes the width so the resize handles sit on the frame edges.
   return (
-    <FrameWrapper ref={ref}>
-      <InnerEmbed ref={ref} style={style} {...props} />
+    <FrameWrapper
+      ref={ref}
+      $dragging={!!dragging}
+      style={{ width: width || "100%" }}
+    >
+      <InnerEmbed style={style} {...props} />
       {isEditable && isResizable && (
-        <>
-          <ResizeBottom
-            onPointerDown={handlePointerDown("bottom")}
-            $dragging={!!dragging}
-          />
-        </>
+        <ResizeHandles
+          onPointerDown={handlePointerDown}
+          onDoubleClick={handleDoubleClick}
+          isVisible={!!dragging}
+        />
       )}
     </FrameWrapper>
   );
 };
 
-const InnerEmbed = React.forwardRef<HTMLIFrameElement, Props>(
-  function InnerEmbed_(
-    { isEditable, isSelected, node, embeds, embedsDisabled, style },
-    ref
-  ) {
-    const cache = React.useMemo(
-      () => getMatchingEmbed(embeds, node.attrs.href),
-      [embeds, node.attrs.href]
-    );
+function InnerEmbed({
+  isEditable,
+  isSelected,
+  node,
+  embeds,
+  embedsDisabled,
+  style,
+}: Props) {
+  const cache = React.useMemo(
+    () => getMatchingEmbed(embeds, node.attrs.href),
+    [embeds, node.attrs.href]
+  );
 
-    if (!cache) {
-      return null;
-    }
-
-    const { embed, matches } = cache;
-
-    if (embedsDisabled) {
-      return (
-        <DisabledEmbed
-          href={node.attrs.href}
-          embed={embed}
-          isEditable={isEditable}
-          isSelected={isSelected}
-        />
-      );
-    }
-
-    if (embed.transformMatch) {
-      const src = embed.transformMatch(matches);
-      return (
-        <Frame
-          ref={ref}
-          src={src}
-          style={style}
-          isSelected={isSelected}
-          canonicalUrl={embed.hideToolbar ? undefined : node.attrs.href}
-          title={embed.title}
-          referrerPolicy="strict-origin-when-cross-origin"
-          border
-        />
-      );
-    }
-
-    if ("component" in embed) {
-      return (
-        // @ts-expect-error Component type
-        <embed.component
-          ref={ref}
-          attrs={node.attrs}
-          style={style}
-          matches={matches}
-          isEditable={isEditable}
-          isSelected={isSelected}
-          embed={embed}
-        />
-      );
-    }
-
+  if (!cache) {
     return null;
   }
-);
 
-const FrameWrapper = styled.div`
+  const { embed, matches } = cache;
+
+  if (embedsDisabled) {
+    return (
+      <DisabledEmbed
+        href={node.attrs.href}
+        embed={embed}
+        isEditable={isEditable}
+        isSelected={isSelected}
+      />
+    );
+  }
+
+  if (embed.transformMatch) {
+    const src = embed.transformMatch(matches);
+    return (
+      <Frame
+        src={src}
+        style={style}
+        isSelected={isSelected}
+        canonicalUrl={embed.hideToolbar ? undefined : node.attrs.href}
+        title={embed.title}
+        referrerPolicy="strict-origin-when-cross-origin"
+        border
+      />
+    );
+  }
+
+  if ("component" in embed) {
+    return (
+      // @ts-expect-error Component type
+      <embed.component
+        attrs={node.attrs}
+        style={style}
+        matches={matches}
+        isEditable={isEditable}
+        isSelected={isSelected}
+        embed={embed}
+      />
+    );
+  }
+
+  return null;
+}
+
+const FrameWrapper = styled.div<{ $dragging: boolean }>`
   line-height: 0;
   position: relative;
   margin-left: auto;
@@ -139,7 +136,7 @@ const FrameWrapper = styled.div`
   max-width: 100%;
 
   transition-property: width, max-height;
-  transition-duration: 150ms;
+  transition-duration: ${(props) => (props.$dragging ? "0ms" : "150ms")};
   transition-timing-function: ease-in-out;
 
   &:hover {

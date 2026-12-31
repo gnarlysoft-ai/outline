@@ -1,12 +1,13 @@
-import { isUUID } from "class-validator";
 import type {
+  CountOptions,
   Identifier,
   InferAttributes,
   InferCreationAttributes,
   NonNullFindOptions,
   FindOptions,
+  WhereOptions,
 } from "sequelize";
-import { EmptyResultError } from "sequelize";
+import { EmptyResultError, Op } from "sequelize";
 import {
   Column,
   DataType,
@@ -22,17 +23,17 @@ import {
   BeforeValidate,
   IsDate,
 } from "sequelize-typescript";
-import slugify from "slugify";
+import slugify from "@server/utils/slugify";
 import type { ProsemirrorData } from "@shared/types";
-import { UrlHelper } from "@shared/utils/UrlHelper";
 import { DocumentValidation } from "@shared/validations";
 import { generateUrlId } from "@server/utils/url";
+import type { Context } from "@server/types";
 import Collection from "./Collection";
+import Document from "./Document";
 import Revision from "./Revision";
 import Team from "./Team";
 import User from "./User";
 import ParanoidModel from "./base/ParanoidModel";
-import Fix from "./decorators/Fix";
 import IsHexColor from "./validators/IsHexColor";
 import Length from "./validators/Length";
 
@@ -41,6 +42,11 @@ type AdditionalFindOptions = {
   includeState?: boolean;
   rejectOnEmpty?: boolean | Error;
 };
+
+type TeamLookupOptions = Omit<
+  FindOptions<Template> & AdditionalFindOptions,
+  "userId" | "transaction"
+>;
 
 @DefaultScope(() => ({
   include: [
@@ -87,7 +93,6 @@ type AdditionalFindOptions = {
   },
 }))
 @Table({ tableName: "documents", modelName: "template" })
-@Fix
 class Template extends ParanoidModel<
   InferAttributes<Template>,
   Partial<InferCreationAttributes<Template>>
@@ -101,22 +106,22 @@ class Template extends ParanoidModel<
     msg: `urlId must be 10 characters`,
   })
   @Unique
-  @Column
+  @Column(DataType.STRING)
   urlId: string;
 
   @Length({
     max: DocumentValidation.maxTitleLength,
     msg: `Template title must be ${DocumentValidation.maxTitleLength} characters or less`,
   })
-  @Column
+  @Column(DataType.STRING)
   title: string;
 
   @Default(false)
-  @Column
+  @Column(DataType.BOOLEAN)
   fullWidth: boolean;
 
   @Default(true)
-  @Column
+  @Column(DataType.BOOLEAN)
   template: boolean;
 
   /** The version of the editor last used to edit this template. */
@@ -124,7 +129,7 @@ class Template extends ParanoidModel<
     max: 255,
     msg: `editorVersion must be 255 characters or less`,
   })
-  @Column
+  @Column(DataType.STRING)
   editorVersion: string | null;
 
   /** An icon to use as the template icon. */
@@ -132,16 +137,16 @@ class Template extends ParanoidModel<
     max: 50,
     msg: `icon must be 50 characters or less`,
   })
-  @Column
+  @Column(DataType.STRING)
   icon: string | null;
 
   /** The color of the icon. */
   @IsHexColor
-  @Column
+  @Column(DataType.STRING)
   color: string | null;
 
   /** The likely language of the template, in ISO 639-1 format. */
-  @Column
+  @Column(DataType.STRING)
   language: string | null;
 
   /**
@@ -185,7 +190,7 @@ class Template extends ParanoidModel<
 
   /** Whether the template is published, and if so when. */
   @IsDate
-  @Column
+  @Column(DataType.DATE)
   publishedAt: Date | null;
 
   // getters
@@ -208,37 +213,133 @@ class Template extends ParanoidModel<
     return !this.collectionId;
   }
 
+  /**
+   * Returns whether this template is an unpublished draft, only visible to the
+   * user that created it.
+   *
+   * @returns boolean
+   */
+  get isDraft() {
+    return !this.publishedAt;
+  }
+
   @BeforeValidate
   static createUrlId(model: Template) {
     return (model.urlId = model.urlId || generateUrlId());
   }
 
   /**
-   * Overrides the standard findByPk behavior to allow also querying by urlId
+   * Finds the templates that match the options and that the user in the
+   * context can read. The memberships of the user are loaded, so that
+   * policies can be presented for the templates.
    *
-   * @param id uuid or urlId
-   * @param options FindOptions
-   * @returns A promise resolving to a template instance or null
+   * @param ctx the context with the user and the transaction.
+   * @param options the find options.
+   * @returns a promise that resolves to the templates.
+   */
+  static async findAllWithCtx(
+    ctx: Context,
+    options: FindOptions<Template> = {}
+  ): Promise<Template[]> {
+    return this.scope([
+      "defaultScope",
+      { method: ["withMembership", ctx.auth.user.id, options.paranoid] },
+    ]).findAll({
+      transaction: ctx.transaction,
+      ...options,
+      where: {
+        [Op.and]: [options.where ?? {}, await this.accessibleWhere(ctx)],
+      },
+    });
+  }
+
+  /**
+   * Counts the templates that match the options and that the user in the
+   * context can read.
+   *
+   * @param ctx the context with the user and the transaction.
+   * @param options the count options.
+   * @returns a promise that resolves to the number of templates.
+   */
+  static async countWithCtx(
+    ctx: Context,
+    options: Omit<CountOptions<Template>, "group"> = {}
+  ): Promise<number> {
+    return this.count({
+      transaction: ctx.transaction,
+      ...options,
+      where: {
+        [Op.and]: [options.where ?? {}, await this.accessibleWhere(ctx)],
+      },
+    });
+  }
+
+  /**
+   * Finds a template in the actor’s team and loads their memberships.
+   * Callers must still authorize the requested action.
+   *
+   * @param ctx the authenticated context and transaction.
+   * @param id the UUID or slug.
+   * @param options additional filters and loading options.
+   * @returns the matching template or null.
+   * @throws if rejectOnEmpty is set and no template matches.
+   */
+  static async findByPkWithCtx(
+    ctx: Context,
+    id: Identifier,
+    options: TeamLookupOptions & { rejectOnEmpty: true | Error }
+  ): Promise<Template>;
+  static async findByPkWithCtx(
+    ctx: Context,
+    id: Identifier,
+    options?: TeamLookupOptions
+  ): Promise<Template | null>;
+  static async findByPkWithCtx(
+    ctx: Context,
+    id: Identifier,
+    options: TeamLookupOptions = {}
+  ): Promise<Template | null> {
+    return this.findByIdentifier(
+      id,
+      {
+        ...options,
+        userId: ctx.auth.user.id,
+        transaction: ctx.transaction,
+      },
+      ctx
+    );
+  }
+
+  /**
+   * Finds a template by UUID or slug without a team constraint.
+   *
+   * @param id the UUID or slug.
+   * @param options the loading options.
+   * @returns the matching template or null.
+   * @throws if rejectOnEmpty is set and no template matches.
    */
   static async findByPk(
     id: Identifier,
     options?: NonNullFindOptions<Template> & AdditionalFindOptions
   ): Promise<Template>;
-
   static async findByPk(
     id: Identifier,
     options?: FindOptions<Template> & AdditionalFindOptions
   ): Promise<Template | null>;
-
   static async findByPk(
     id: Identifier,
     options: (NonNullFindOptions<Template> | FindOptions<Template>) &
       AdditionalFindOptions = {}
   ): Promise<Template | null> {
-    if (typeof id !== "string") {
-      return null;
-    }
+    return this.findByIdentifier(id, options);
+  }
 
+  private static async findByIdentifier(
+    id: Identifier,
+    options: FindOptions<Template> & AdditionalFindOptions,
+    ctx?: Context
+  ): Promise<Template | null> {
+    const where = this.lookupWhere(id, ctx, options.where);
     const { includeState, userId, ...rest } = options;
 
     // allow default preloading of collection membership if `userId` is passed in find options
@@ -250,40 +351,43 @@ class Template extends ParanoidModel<
       },
     ]);
 
-    if (isUUID(id)) {
-      const template = await scope.findOne({
-        where: {
-          id,
-        },
-        ...rest,
-        rejectOnEmpty: false,
-      });
+    const template = where
+      ? await scope.findOne({
+          ...rest,
+          where: { ...where, template: true },
+          rejectOnEmpty: false,
+        })
+      : null;
 
-      if (!template && rest.rejectOnEmpty) {
-        throw new EmptyResultError(`Template doesn't exist with id: ${id}`);
-      }
-
-      return template;
+    if (!template && rest.rejectOnEmpty) {
+      throw rest.rejectOnEmpty instanceof Error
+        ? rest.rejectOnEmpty
+        : new EmptyResultError(`Template doesn't exist with id: ${String(id)}`);
     }
 
-    const match = id.match(UrlHelper.SLUG_URL_REGEX);
-    if (match) {
-      const template = await scope.findOne({
-        where: {
-          urlId: match[1],
-        },
-        ...rest,
-        rejectOnEmpty: false,
-      });
+    return template;
+  }
 
-      if (!template && rest.rejectOnEmpty) {
-        throw new EmptyResultError(`Template doesn't exist with id: ${id}`);
-      }
-
-      return template;
-    }
-
-    return null;
+  /**
+   * Returns the condition that limits a template query to the templates that
+   * the user in the context can read.
+   *
+   * @param ctx the context with the user and the transaction.
+   * @returns a promise that resolves to the where condition.
+   */
+  private static async accessibleWhere(
+    ctx: Context
+  ): Promise<WhereOptions<Template>> {
+    return {
+      teamId: ctx.auth.user.teamId,
+      [Op.or]: [
+        // Workspace templates have no collection and every user can read them.
+        { collectionId: { [Op.is]: null } },
+        await Document.accessibleWhere(ctx.auth.user, {
+          transaction: ctx.transaction,
+        }),
+      ],
+    };
   }
 }
 

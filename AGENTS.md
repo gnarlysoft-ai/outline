@@ -1,195 +1,93 @@
-Outline is a fast, collaborative knowledge base built for teams. It's built with React and TypeScript in both frontend and backend, uses a real-time collaboration engine, and is designed for excellent performance and user experience. The backend is a Koa server with an RPC API and uses PostgreSQL and Redis. The application can be self-hosted or used as a cloud service.
+Outline is a collaborative knowledge base. React + TypeScript frontend, Koa RPC API backend, PostgreSQL, Redis, and a Y.js real-time collaboration engine. Self-hosted or cloud.
 
-There is a web client which is fully responsive and works on mobile devices.
+- **`app/`** - React web app with MobX state, fully responsive
+- **`server/`** - Koa API server, Sequelize ORM, background workers
+- **`shared/`** - Shared types, utilities, and editor (Prosemirror)
+- **`plugins/`** - Plugins that extend functionality
 
-**Monorepo Structure:**
+See docs/ARCHITECTURE.md for details.
 
-- **`app/`** - React web application with MobX state management
-- **`server/`** - Koa API server with Sequelize ORM and background workers
-- **`shared/`** - Shared TypeScript types, utilities, and editor components
-- **`plugins/`** - Plugin system for extending functionality
-- **`public/`** - Static assets served directly
-- **Various config files** - TypeScript, Vite, Jest, Prettier, Oxlint configurations
+## General
 
-Refer to /docs/ARCHITECTURE.md for detailed architecture documentation.
+- Do not create new markdown (.md) files.
+- Use early returns.
+- Leave an empty line above every comment, unless it is the first line in a block.
+- Do not replace smart quotes ("") or ('') with simple quotes.
+- Do not add translation strings manually; they are extracted from the code.
+- UI strings use US English and full grammar. Do not join two sentences with a comma.
+- Use yarn. After a version change, run `yarn install`.
+- For a `resolutions` security fix in a transitive dependency, target only the vulnerable descriptors found in `yarn.lock`, one entry per range, e.g. `"qs@npm:^6.5.2": "^6.14.2"`. Do not override the package globally.
 
-## Instructions
+## TypeScript
 
-You're an expert in the following areas:
-
-- TypeScript
-- React and React Router
-- MobX and MobX-React
-- Node.js and Koa
-- Sequelize ORM
-- PostgreSQL
-- Redis
-- HTML, CSS and Styled Components
-- Prosemirror (rich text editor)
-- WebSockets and real-time collaboration
-
-## General Guidelines
-
-- Critical – Do not create new markdown (.md) files.
-- Use early returns for readability.
-- Emphasize type safety and static analysis.
-- Follow consistent Prettier formatting.
-- Do not replace smart quotes ("") or ('') with simple quotes ("").
-- Do not add translation strings manually; they will be extracted automatically from the codebase.
-
-## Dependencies and Upgrading
-
-- Use yarn for all dependency management.
-- After updating dependency versions, install to update lockfiles:
-
-```bash
-yarn install
-```
-
-## TypeScript Usage
-
-- Use strict mode.
-- Avoid "unknown" unless absolutely necessary.
-- Never use "any".
-- Prefer type definitions; avoid type assertions (as, !).
+- Strict mode. Never use `any`; avoid `unknown` unless needed.
+- Avoid type assertions (`as`, `!`).
 - Always use curly braces for if statements.
-- Avoid # for private properties.
-- Prefer interface over type for object shapes.
+- Do not use `#` private properties.
+- Prefer `interface` over `type` for object shapes.
+- Class member order: public static, public, protected, private.
+- Exported members at the top of the file. Use named exports for new components and classes.
+- All exported functions and classes need JSDoc: a description, then a blank line, then `@param`/`@returns` (start lowercase, end with a period) and `@throws` if applicable.
 
-## Classes & Code Organization
+## React
 
-### Class Member Order
+- Functional components with hooks. Prefix event handlers with "handle".
+- Do not import React unless used directly. Style with styled-components.
+- Use semantic HTML and ARIA roles for accessibility.
+- In components that stay mounted across navigation (layout, sidebar, command bar), do not use `useLocation`. Use `useLocationSelector`, or read `history.location` in effects and handlers.
+- Give stable props to memoized and `observer` components, especially list rows. Do not create new arrays, objects, or JSX each render; use shared constants for empty arrays.
+- Do not read `ref.current` during render to pass it to props or context. Keep the element in state with a callback ref.
+- If the initial value of `useState` reads observables, use a lazy initializer.
 
-1. Public static variables
-2. Public static methods
-3. Public variables
-4. Public methods
-5. Protected variables & methods
-6. Private variables & methods
+## MobX
 
-### Exports
+- Stores live in `app/stores/`. Keep business logic in stores, not components.
+- Do not read an observable during render only for an effect or a per-item check. Use `useComputed` to derive a narrow value.
+- Use `observable.map`, not a set, when observers check membership by key.
+- Per-row store lookups must not scan a computed list such as `orderedData`.
+- A context value provided near the app root must not change on navigation. Expose changing store values as getters.
+- Deduplicate model/store fetches with `CoalescedFetch` or `KeyedCoalescedFetch`, not an `isFetching` early return.
 
-- Exported members must appear at the top of the file.
-- Always use named exports for new components & classes.
-- Document ALL public/exported functions with JSDoc.
+## Database
 
-## React Usage
-
-- Use functional components with hooks.
-- Event handlers should be prefixed with "handle", like "handleClick" for onClick.
-- Avoid unnecessary re-renders by using React.memo, useMemo, and useCallback appropriately.
-- Use descriptive prop types with TypeScript interfaces.
-- Do not import React unless it is used directly.
-- Use styled-components for component styling.
-- Ensure high accessibility (a11y) standards using ARIA roles and semantic HTML.
-
-## MobX State Management
-
-- Use MobX stores for global state management.
-- Keep stores in `app/stores/`.
-- Use `observable`, `action`, and `computed` decorators appropriately.
-- Prefer computed values over manual calculations in render.
-- Keep business logic in stores, not components.
-
-## Database & ORM
-
-- Use Sequelize models in `server/models/`.
-- Generate migrations with Sequelize CLI:
-
-```bash
-yarn sequelize migration:create --name=add-field-to-table
-```
-
-- Run migrations with `yarn db:migrate`.
+- Create migrations with `yarn sequelize migration:create --name=add-field-to-table`, run with `yarn db:migrate`.
 - Use transactions for multi-table operations.
-- Add appropriate indexes for query performance.
-- Always handle database errors gracefully.
+- When filters constrain the same field, intersect them with `Op.and`; do not overwrite operators.
+- Replace array or JSON attributes; do not mutate them in place. Reload the model in tests to verify.
+- Schedule background work that depends on a transaction from `afterCommit`, with non-fatal scheduling.
+- For row locks used only for non-key updates or soft deletes, use `LOCK.NO_KEY_UPDATE`, and set `lock.of` to the target model when includes or scopes add joins.
+- For bulk deletions, load and delete each model in the transaction with request context, so processors receive per-item events.
 
-## API Design
+## API and Auth
 
-- RESTful endpoints under `/api/`.
-- Authentication endpoints under `/auth/`.
-- Use consistent error responses.
-- Validate request data using the validation middleware and schemas
-- Use presenters to format API responses.
-- Keep API routes thin, use model methods for business logic, or commands if logic spans multiple models.
-
-## Authentication & Authorization
-
-- JWT tokens for authentication.
-- Policies in `server/policies/` for authorization.
-- Use cancan-style ability checks.
-- Use authenticated middleware for protected routes.
-- Always verify user permissions before data access.
-
-## Real-time Collaboration
-
-- WebSocket connections for real-time updates.
-- Use Y.js for collaborative editing.
-- Handle connection state changes gracefully.
-
-## Documentation
-
-- All public/exported functions & classes must have JSDoc.
-- Include:
-  - Description
-  - @param and @return (start lowercase, end with period)
-  - @throws if applicable
-- Add a newline between the description and the @ block.
-- Use correct punctuation.
-
-## Testing
-
-- Run tests with Jest:
-
-```bash
-# Run a specific test file (preferred)
-yarn test path/to/test.spec.ts
-
-# Run every test (avoid)
-yarn test
-
-# Run test suites (avoid)
-yarn test:app      # All frontend tests
-yarn test:server   # All backend tests
-yarn test:shared   # All shared code tests
-```
-
-- Write unit tests for utilities and business logic in a collocated .test.ts file.
-- Do not create new test directories
-- Mock external dependencies appropriately in **mocks** folder.
-- Aim for high code coverage but focus on critical paths.
-
-## Code Quality
-
-- Use Oxlint for linting: `yarn lint`
-- Format code with Prettier: `yarn format`
-- Check types with TypeScript: `yarn tsc`
-- Pre-commit hooks run automatically via Husky.
-- Fix linting issues before committing.
-
-## Error Handling
-
-- Use custom error classes in `server/errors.ts`.
-- Always catch and handle errors appropriately.
-- Log errors with appropriate context.
-- Return user-friendly error messages.
-- Never expose sensitive information in errors.
-
-## Performance
-
-- Use React.memo for expensive components.
-- Implement pagination for large lists.
-- Use database indexes effectively.
-- Cache expensive computations.
-- Monitor performance with appropriate tools.
-- Lazy load routes and components where appropriate.
+- Validate requests with schemas. Format responses with presenters.
+- Keep routes thin; put logic in model methods, or commands if it spans models.
+- Authorize with policies in `server/policies/` before data access.
+- After loading a document or collection from a slug-accepting parameter, use the loaded model's `id` for later queries and writes.
+- Use `Redis.ephemeralClient` for request-path caches, rate limits, and locks.
+- Use error classes from `server/errors.ts`.
 
 ## Security
 
-- Sanitize all user input.
-- Use CSRF protection.
-- Use rateLimiter middleware for sensitive endpoints.
-- Follow OWASP guidelines.
-- Never store sensitive data in plain text.
-- Use environment variables for secrets.
+- Sanitize all user input. Do not expose sensitive information in errors.
+- Keep secrets in environment variables. Never store sensitive data in plain text.
+- Use the rateLimiter middleware for sensitive endpoints.
+- Routes that change login credentials or authenticators must use `AuthenticationType.APP`.
+- Always use `sanitizeUrl()` when setting `href` or `src` from user data in Prosemirror `toDOM`; it writes raw DOM.
+- When reading untrusted response bodies or archives, enforce size and count limits while reading, not after buffering.
+- Log through `Logger`, which removes credentials from log data with `server/logging/sanitize.ts`.
+
+## Editor
+
+- In editor mouse handlers, get the element with `getEventTargetElement`.
+
+## Testing
+
+- Run one file: `yarn test path/to/file.test.ts`. Avoid running full suites.
+- Collocate tests in a `.test.ts` file. Do not create test directories.
+- Server tests share a module registry. A server test that uses `vi.mock` or `vi.resetModules` must start with `// @vitest-isolate true`.
+- Put mocks of external dependencies in `__mocks__`.
+
+## Code quality
+
+- `yarn lint` (Oxlint), `yarn format` (oxfmt), `yarn tsc`. Husky runs pre-commit hooks.

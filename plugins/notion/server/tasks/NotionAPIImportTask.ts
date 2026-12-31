@@ -1,7 +1,8 @@
 import { APIResponseError, APIErrorCode } from "@notionhq/client";
+import { uniqBy } from "es-toolkit/compat";
 import type { ImportTaskInput, ImportTaskOutput } from "@shared/schema";
 import type { IntegrationService, ProsemirrorDoc } from "@shared/types";
-import { ProsemirrorHelper } from "@shared/utils/ProsemirrorHelper";
+import { ProsemirrorDataHelper } from "@shared/utils/ProsemirrorDataHelper";
 import { CollectionValidation, DocumentValidation } from "@shared/validations";
 import Logger from "@server/logging/Logger";
 import { Integration } from "@server/models";
@@ -17,7 +18,7 @@ import { NotionConverter } from "../utils/NotionConverter";
 type ChildPage = { type: PageType; externalId: string };
 
 type ParsePageOutput = ImportTaskOutput[number] & {
-  collectionExternalId?: string;
+  rootExternalId?: string;
   children: ChildPage[];
 };
 
@@ -29,15 +30,19 @@ export default class NotionAPIImportTask extends APIImportTask<IntegrationServic
   ];
 
   /**
-   * Process the Notion import task.
+   * Process a Notion page-phase import task.
    * This fetches data from Notion and converts it to task output.
    *
    * @param importTask ImportTask model to process.
    * @returns Promise with output that resolves once processing has completed.
    */
-  protected async process(
+  protected async processPage(
     importTask: ImportTask<IntegrationService.Notion>
   ): Promise<ProcessOutput<IntegrationService.Notion>> {
+    if (!importTask.import.integrationId) {
+      throw new Error("Notion import is missing integrationId");
+    }
+
     const integration = await Integration.scope("withAuthentication").findByPk(
       importTask.import.integrationId,
       { rejectOnEmpty: true }
@@ -45,18 +50,37 @@ export default class NotionAPIImportTask extends APIImportTask<IntegrationServic
 
     const client = new NotionClient(integration.authentication.token);
 
-    const parsedPages: (ParsePageOutput | null)[] = [];
-    for (const item of importTask.input) {
-      parsedPages.push(await this.processPage({ item, client }));
-    }
+    // Settle every page before failing so no requests outlive this attempt.
+    const results = await Promise.allSettled(
+      importTask.input.map((item) => this.parsePage({ item, client }))
+    );
 
-    // Filter out any null results (from pages/databases that couldn't be accessed)
-    const validParsedPages = parsedPages.filter(Boolean) as ParsePageOutput[];
+    const parsedPages: (ParsePageOutput & { ancestorExternalIds: string[] })[] =
+      [];
+    results.forEach((result, index) => {
+      if (result.status === "rejected") {
+        throw result.reason;
+      }
 
-    const taskOutput: ImportTaskOutput = validParsedPages.map((parsedPage) => ({
+      const parsedPage = result.value;
+      const item = importTask.input[index];
+
+      // Skip pages/databases that couldn't be accessed
+      if (parsedPage) {
+        parsedPages.push({
+          ...parsedPage,
+          ancestorExternalIds: [
+            ...(item.ancestorExternalIds ?? []),
+            item.externalId,
+          ],
+        });
+      }
+    });
+
+    const taskOutput: ImportTaskOutput = parsedPages.map((parsedPage) => ({
       externalId: parsedPage.externalId,
       title: parsedPage.title,
-      emoji: parsedPage.emoji,
+      icon: parsedPage.icon,
       content: parsedPage.content,
       author: parsedPage.author,
       createdAt: parsedPage.createdAt,
@@ -64,13 +88,26 @@ export default class NotionAPIImportTask extends APIImportTask<IntegrationServic
     }));
 
     const childTasksInput: ImportTaskInput<IntegrationService.Notion> =
-      validParsedPages.flatMap((parsedPage) =>
-        parsedPage.children.map((childPage) => ({
-          type: childPage.type,
-          externalId: childPage.externalId,
-          parentExternalId: parsedPage.externalId,
-          collectionExternalId: parsedPage.collectionExternalId,
-        }))
+      parsedPages.flatMap((parsedPage) =>
+        uniqBy(parsedPage.children, "externalId")
+          .filter((childPage) => {
+            // A page that contains one of its ancestors would be queued forever.
+            if (parsedPage.ancestorExternalIds.includes(childPage.externalId)) {
+              Logger.warn(
+                `Skipping Notion page ${childPage.externalId} - it is an ancestor of ${parsedPage.externalId}`,
+                { importId: importTask.importId }
+              );
+              return false;
+            }
+            return true;
+          })
+          .map((childPage) => ({
+            type: childPage.type,
+            externalId: childPage.externalId,
+            parentExternalId: parsedPage.externalId,
+            rootExternalId: parsedPage.rootExternalId,
+            ancestorExternalIds: parsedPage.ancestorExternalIds,
+          }))
       );
 
     return { taskOutput, childTasksInput };
@@ -96,32 +133,34 @@ export default class NotionAPIImportTask extends APIImportTask<IntegrationServic
    * @param client Notion client.
    * @returns Promise of parsed page output that resolves when the task is scheduled.
    */
-  private async processPage({
+  private async parsePage({
     item,
     client,
   }: {
     item: ImportTaskInput<IntegrationService.Notion>[number];
     client: NotionClient;
   }): Promise<ParsePageOutput | null> {
-    const collectionExternalId = item.collectionExternalId ?? item.externalId;
+    const rootExternalId =
+      item.rootExternalId ?? item.collectionExternalId ?? item.externalId;
     const titleMaxLength =
-      item.externalId === collectionExternalId // This means it's a root page which will be imported as a collection
+      item.externalId === rootExternalId // This means it's a root page (materialized as a collection or root document)
         ? CollectionValidation.maxNameLength
         : DocumentValidation.maxTitleLength;
 
     try {
       // Convert Notion database to an empty page with "pages in database" as its children.
       if (item.type === PageType.Database) {
-        const { pages, ...databaseInfo } = await client.fetchDatabase(
+        const { pages, emoji, ...databaseInfo } = await client.fetchDatabase(
           item.externalId,
           { titleMaxLength }
         );
 
         return {
           ...databaseInfo,
+          icon: emoji,
           externalId: item.externalId,
-          content: ProsemirrorHelper.getEmptyDocument() as ProsemirrorDoc,
-          collectionExternalId,
+          content: ProsemirrorDataHelper.getEmpty() as ProsemirrorDoc,
+          rootExternalId,
           children: pages.map((page) => ({
             type: page.type,
             externalId: page.id,
@@ -129,15 +168,17 @@ export default class NotionAPIImportTask extends APIImportTask<IntegrationServic
         };
       }
 
-      const { blocks, ...pageInfo } = await client.fetchPage(item.externalId, {
-        titleMaxLength,
-      });
+      const { blocks, emoji, ...pageInfo } = await client.fetchPage(
+        item.externalId,
+        { titleMaxLength }
+      );
 
       return {
         ...pageInfo,
+        icon: emoji,
         externalId: item.externalId,
         content: NotionConverter.page({ children: blocks } as NotionPage),
-        collectionExternalId,
+        rootExternalId,
         children: this.parseChildPages(blocks),
       };
     } catch (error) {

@@ -1,18 +1,22 @@
 import isEqual from "fast-deep-equal";
-import isArray from "lodash/isArray";
-import isObject from "lodash/isObject";
-import pick from "lodash/pick";
+import { isUndefined, omitBy } from "es-toolkit";
+import { isArray, isObject, pick } from "es-toolkit/compat";
 import type {
   Attributes,
+  CountOptions,
   CreateOptions,
   CreationAttributes,
+  DestroyOptions,
   FindOptions,
   FindOrCreateOptions,
+  Identifier,
   ModelStatic,
   NonAttribute,
   SaveOptions,
+  ScopeOptions,
+  WhereOptions,
 } from "sequelize";
-import { DataTypes, UniqueConstraintError } from "sequelize";
+import { DataTypes, Op, UniqueConstraintError } from "sequelize";
 import {
   AfterCreate,
   AfterDestroy,
@@ -22,16 +26,22 @@ import {
   BeforeSave,
   Model as SequelizeModel,
 } from "sequelize-typescript";
+import isUUID from "validator/lib/isUUID";
+import { UrlHelper } from "@shared/utils/UrlHelper";
 import Logger from "@server/logging/Logger";
-import type { Replace, APIContext } from "@server/types";
-import { getChangsetSkipped } from "../decorators/Changeset";
+import type { Replace, Context } from "@server/types";
+import { toHookContext, type HookContextFields } from "@server/context";
+import { getChangesetSkipped } from "../decorators/Changeset";
 import { InternalError } from "@server/errors";
+import { afterCommit } from "@server/storage/transaction";
 
-type EventOverrideOptions = {
+export type EventOverrideOptions = {
   /** Override the default event name. */
   name?: string;
   /** Additional data to publish in the event. */
   data?: Record<string, unknown>;
+  /** The user that the event is about, defaults to the userId of the model. */
+  userId?: string;
   /**
    * Whether to persist the event to the database. Defaults to true when using any `withCtx` methods.
    */
@@ -45,12 +55,27 @@ type EventOptions = EventOverrideOptions & {
   publish: boolean;
 };
 
-export type HookContext = APIContext["context"] & { event?: EventOptions };
+export type HookContext = HookContextFields & { event?: EventOptions };
+
+/** A scope for a query. `null` removes the default scope. */
+type ModelScope =
+  | string
+  | ScopeOptions
+  | readonly (string | ScopeOptions)[]
+  | null;
 
 class Model<
+  // oxlint-disable-next-line @typescript-eslint/no-explicit-any -- Sequelize's Attributes<M> resolves to never under object default; load-bearing for static helpers like saveWithCtx<M extends Model>.
   TModelAttributes extends object = any,
   TCreationAttributes extends object = TModelAttributes,
 > extends SequelizeModel<TModelAttributes, TCreationAttributes> {
+  /**
+   * Disables Sequelize's public class field detection, which reports a false positive for the
+   * per-instance accessors that sequelize-strict-attributes installs on attributes omitted from
+   * a query's selection.
+   */
+  static _overwrittenAttributesChecked = true;
+
   /**
    * The namespace to use for events - defaults to the table name if none is provided.
    */
@@ -60,12 +85,12 @@ class Model<
    * Validates this instance, and if the validation passes, persists it to the database.
    */
   public saveWithCtx<M extends Model>(
-    ctx: APIContext,
+    ctx: Context,
     options?: SaveOptions<Attributes<M>>,
     eventOpts?: EventOverrideOptions
   ) {
     const hookContext: HookContext = {
-      ...ctx.context,
+      ...toHookContext(ctx),
       event: {
         ...eventOpts,
         publish: true,
@@ -75,31 +100,42 @@ class Model<
   }
 
   /**
-   * This is the same as calling `set` and then calling `save`.
+   * This is the same as calling `fill` and then calling `save`.
    */
   public updateWithCtx(
-    ctx: APIContext,
+    ctx: Context,
     keys: Partial<TModelAttributes>,
     eventOpts?: EventOverrideOptions
   ) {
     const hookContext: HookContext = {
-      ...ctx.context,
+      ...toHookContext(ctx),
       event: {
         ...eventOpts,
         publish: true,
       },
     };
-    this.set(keys);
+    this.fill(keys);
     return this.save(hookContext);
+  }
+
+  /**
+   * Sets the given attributes on the instance, skipping any with an undefined
+   * value. Use `null` to clear an attribute.
+   *
+   * @param keys the attributes to set.
+   * @returns the instance.
+   */
+  public fill(keys: Partial<TModelAttributes>) {
+    return this.set(omitBy(keys, isUndefined));
   }
 
   /**
    * Destroy the row corresponding to this instance. Depending on your setting for paranoid, the row will
    * either be completely deleted, or have its deletedAt timestamp set to the current time.
    */
-  public destroyWithCtx(ctx: APIContext, eventOpts?: EventOverrideOptions) {
+  public destroyWithCtx(ctx: Context, eventOpts?: EventOverrideOptions) {
     const hookContext: HookContext = {
-      ...ctx.context,
+      ...toHookContext(ctx),
       event: {
         ...eventOpts,
         publish: true,
@@ -111,9 +147,9 @@ class Model<
   /**
    * Restore the row corresponding to this instance. Only available for paranoid models.
    */
-  public restoreWithCtx(ctx: APIContext, eventOpts?: EventOverrideOptions) {
+  public restoreWithCtx(ctx: Context, eventOpts?: EventOverrideOptions) {
     const hookContext: HookContext = {
-      ...ctx.context,
+      ...toHookContext(ctx),
       event: {
         ...eventOpts,
         publish: true,
@@ -126,25 +162,25 @@ class Model<
    * Find a row that matches the query, or build and save the row if none is found.
    * The successful result of the promise will be (instance, created) - Make sure to use `.then(([...]))`
    *
-   * @param ctx The API context.
+   * @param ctx The context.
    * @param options The find or create options.
    * @param eventOpts Optional event override options.
    * @returns a tuple of the instance and a boolean indicating if it was created.
    */
   public static async findOrCreateWithCtx<M extends Model>(
     this: ModelStatic<M>,
-    ctx: APIContext,
+    ctx: Context,
     options: FindOrCreateOptions<Attributes<M>, CreationAttributes<M>>,
     eventOpts?: EventOverrideOptions
   ): Promise<[M, boolean]> {
     const hookContext: HookContext = {
-      ...ctx.context,
+      ...toHookContext(ctx),
       event: {
         ...eventOpts,
         publish: true,
       },
     };
-    const transaction = ctx.context.transaction;
+    const transaction = ctx.transaction;
 
     // First, try to find an existing record
     const existing = await this.findOne({
@@ -156,12 +192,23 @@ class Model<
       return [existing as M, false];
     }
 
-    // Record not found, try to create it
+    const attributes = Object.assign(
+      {},
+      options.defaults,
+      options.where
+    ) as CreationAttributes<M>;
+
+    // Record not found, try to create it. A savepoint keeps the outer
+    // transaction usable if the insert fails on a unique constraint.
     try {
-      const created = await this.create(
-        { ...options.defaults, ...options.where } as CreationAttributes<M>,
-        { ...hookContext, transaction }
-      );
+      const created = transaction
+        ? await this.sequelize!.transaction({ transaction }, (savepoint) =>
+            this.create(attributes, {
+              ...hookContext,
+              transaction: savepoint,
+            })
+          )
+        : await this.create(attributes, hookContext);
       return [created as M, true];
     } catch (err) {
       // Handle race condition: another request created the record first
@@ -178,17 +225,81 @@ class Model<
   }
 
   /**
+   * Destroys every row that matches the given options, publishing an event for
+   * each. Rows are matched when the destroy runs, so rows written after the
+   * options were prepared are destroyed too.
+   *
+   * @param ctx The context.
+   * @param options The destroy options.
+   * @param eventOpts Optional event override options.
+   * @returns the number of destroyed rows.
+   */
+  public static destroyWithCtx<M extends Model>(
+    this: ModelStatic<M>,
+    ctx: Context,
+    options: DestroyOptions<Attributes<M>>,
+    eventOpts?: EventOverrideOptions
+  ) {
+    const hookContext = {
+      ...toHookContext(ctx),
+      ...options,
+      individualHooks: true,
+      event: {
+        ...eventOpts,
+        publish: true,
+      },
+    };
+    return this.destroy(hookContext);
+  }
+
+  /**
+   * Finds rows without an access check. Use it only for reads that are not
+   * returned or copied for a user, such as locks and background work.
+   *
+   * @param options the find options, and a scope where `null` removes the
+   * default scope.
+   * @returns a promise that resolves to the rows.
+   */
+  public static unsafeFindAll<M extends Model>(
+    this: ModelStatic<M>,
+    options: FindOptions<Attributes<M>> & { scope?: ModelScope } = {}
+  ): Promise<M[]> {
+    const { scope, ...findOptions } = options;
+    const model = scope === undefined ? this : this.scope(scope ?? undefined);
+    return model.findAll(findOptions);
+  }
+
+  /**
+   * Counts rows without an access check. Use it only for counts that are not
+   * shown to a user.
+   *
+   * @param options the count options, and a scope where `null` removes the
+   * default scope.
+   * @returns a promise that resolves to the number of rows.
+   */
+  public static unsafeCount<M extends Model>(
+    this: ModelStatic<M>,
+    options: Omit<CountOptions<Attributes<M>>, "group"> & {
+      scope?: ModelScope;
+    } = {}
+  ): Promise<number> {
+    const { scope, ...countOptions } = options;
+    const model = scope === undefined ? this : this.scope(scope ?? undefined);
+    return model.count(countOptions);
+  }
+
+  /**
    * Builds a new model instance and calls save on it.
    */
   public static createWithCtx<M extends Model>(
     this: ModelStatic<M>,
-    ctx: APIContext,
+    ctx: Context,
     values?: CreationAttributes<M>,
     eventOpts?: EventOverrideOptions,
     createOpts?: CreateOptions<M>
   ) {
     const hookContext = {
-      ...ctx.context,
+      ...toHookContext(ctx),
       ...createOpts,
       event: {
         ...eventOpts,
@@ -248,7 +359,7 @@ class Model<
    *
    * @param name The name of the event.
    * @param model The model that was mutated.
-   * @param context The API context.
+   * @param context The context.
    */
   protected static async insertEvent<T extends Model>(
     name: string,
@@ -280,33 +391,59 @@ class Model<
       );
     }
 
+    const collectionId =
+      "collectionId" in model
+        ? model.collectionId
+        : model instanceof models.collection
+          ? model.id
+          : undefined;
+
+    const documentId =
+      "documentId" in model
+        ? model.documentId
+        : model instanceof models.document
+          ? model.id
+          : undefined;
+
+    let teamId =
+      "teamId" in model
+        ? model.teamId
+        : model instanceof models.team
+          ? model.id
+          : context.auth?.user?.teamId;
+
+    // Membership-style models (e.g. UserMembership, GroupMembership) carry no
+    // teamId of their own, so derive it from the associated document or
+    // collection when the mutating context has no authenticated team. This
+    // guarantees events are never persisted without a team.
+    if (!teamId && (documentId || collectionId)) {
+      const parent = documentId
+        ? await models.document.unscoped().findByPk(documentId, {
+            attributes: ["teamId"],
+            paranoid: false,
+            transaction: context.transaction,
+          })
+        : await models.collection.unscoped().findByPk(collectionId, {
+            attributes: ["teamId"],
+            paranoid: false,
+            transaction: context.transaction,
+          });
+      teamId = parent?.getDataValue("teamId") ?? teamId;
+    }
+
     const attrs = {
       name: `${namespace}.${context.event.name ?? name}`,
       modelId: "modelId" in model ? model.modelId : model.id,
-      collectionId:
-        "collectionId" in model
-          ? model.collectionId
-          : model instanceof models.collection
-            ? model.id
-            : undefined,
-      documentId:
-        "documentId" in model
-          ? model.documentId
-          : model instanceof models.document
-            ? model.id
-            : undefined,
+      collectionId,
+      documentId,
       userId:
-        "userId" in model
+        context.event.userId ??
+        ("userId" in model
           ? model.userId
           : model instanceof models.user
             ? model.id
-            : undefined,
-      teamId:
-        "teamId" in model
-          ? model.teamId
-          : model instanceof models.team
-            ? model.id
-            : context.auth?.user.teamId,
+            : undefined),
+      teamId,
       actorId:
         context.auth?.user?.id ??
         (model instanceof models.user && name === "create"
@@ -322,15 +459,12 @@ class Model<
       return models.event.create(attrs, {
         transaction: context.transaction,
       });
-    } else if (context.transaction) {
-      (context.transaction.parent || context.transaction).afterCommit(() =>
-        // @ts-expect-error Event class
-        models.event.schedule(attrs)
-      );
-    } else {
-      // @ts-expect-error Event class
-      return models.event.schedule(attrs);
     }
+
+    return afterCommit(context.transaction, () =>
+      // @ts-expect-error Event class
+      models.event.schedule(attrs)
+    );
   }
 
   /**
@@ -341,31 +475,85 @@ class Model<
    * @return The total number of results processed.
    */
   static async findAllInBatches<T extends Model>(
-    query: Replace<FindOptions<T>, "limit", "batchLimit"> & {
+    this: ModelStatic<T>,
+    query: Omit<Replace<FindOptions<T>, "limit", "batchLimit">, "order"> & {
       /** The maximum number of results to return, after which the query will stop. */
       totalLimit?: number;
+      /** The order of results, as plain [column, direction] pairs. */
+      order?: Array<[string, "ASC" | "DESC"]>;
     },
     callback: (results: Array<T>, query: FindOptions<T>) => Promise<void>
   ): Promise<number> {
-    let total = 0;
-    const mappedQuery = {
-      ...query,
-      offset: query.offset ?? 0,
-      limit: query.batchLimit ?? 10,
-    };
+    const { batchLimit = 10, totalLimit = Infinity, offset, ...rest } = query;
 
-    let results;
+    // A raw query with an explicit order is trusted to be unique (it may
+    // select aggregates where the primary key is unavailable), otherwise
+    // append the primary key column(s) to guarantee a total, stable order.
+    const order = [...(rest.order ?? [])];
+    if (!rest.raw || order.length === 0) {
+      for (const pk of this.primaryKeyAttributes) {
+        if (!order.some(([column]) => column === pk)) {
+          order.push([pk, "ASC"]);
+        }
+      }
+    }
+
+    // The cursor columns must be selected for their values to be read back,
+    // so add any missing ones when the caller restricts attributes.
+    let attributes = rest.attributes;
+    if (
+      Array.isArray(attributes) &&
+      attributes.every((attr): attr is string => typeof attr === "string")
+    ) {
+      attributes = [
+        ...new Set([...attributes, ...order.map(([column]) => column)]),
+      ];
+    }
+
+    const cursorValue = (row: T, column: string) =>
+      typeof row.get === "function"
+        ? row.get(column)
+        : (row as Record<string, unknown>)[column];
+
+    const buildCursor = (lastRow: T) => ({
+      [Op.or]: order.map(([column, direction], index) => {
+        const clause: Record<string, unknown> = {};
+        for (const [prevColumn] of order.slice(0, index)) {
+          clause[prevColumn] = { [Op.eq]: cursorValue(lastRow, prevColumn) };
+        }
+        clause[column] = {
+          [direction === "DESC" ? Op.lt : Op.gt]: cursorValue(lastRow, column),
+        };
+        return clause;
+      }),
+    });
+
+    let cursor: ReturnType<typeof buildCursor> | undefined;
+    let currentOffset = offset ?? 0;
+    let total = 0;
+    let limit: number;
+    let results: T[];
 
     do {
-      // @ts-expect-error this T
-      results = await this.findAll<T>(mappedQuery);
+      limit = Math.min(batchLimit, totalLimit - total);
+      const findOptions: FindOptions<T> = {
+        ...rest,
+        attributes,
+        order,
+        limit,
+        offset: currentOffset,
+        where: cursor ? { [Op.and]: [rest.where ?? {}, cursor] } : rest.where,
+      };
+      results = await this.findAll<T>(findOptions);
       total += results.length;
-      await callback(results, mappedQuery);
-      mappedQuery.offset += mappedQuery.limit;
-    } while (
-      results.length >= mappedQuery.limit &&
-      (mappedQuery.totalLimit ?? Infinity) > mappedQuery.offset
-    );
+      await callback(results, findOptions);
+
+      if (results.length > 0) {
+        cursor = buildCursor(results[results.length - 1]);
+      }
+      // The cursor supersedes offset-based pagination after the first batch.
+      currentOffset = 0;
+    } while (results.length >= limit && total < totalLimit);
 
     return total;
   }
@@ -392,7 +580,7 @@ class Model<
 
     const virtualFields = (this.constructor as typeof Model).virtualFields;
     const blobFields = (this.constructor as typeof Model).blobFields;
-    const skippedFields = getChangsetSkipped(this);
+    const skippedFields = getChangesetSkipped(this);
 
     for (const change of changes) {
       const previous = this.previous(change);
@@ -414,8 +602,10 @@ class Model<
       ) {
         const difference = Object.keys(previous)
           .concat(Object.keys(current))
-          // @ts-expect-error TODO
-          .filter((key) => !isEqual(previous[key], current[key]));
+          .filter(
+            (key) =>
+              !isEqual(Reflect.get(previous, key), Reflect.get(current, key))
+          );
 
         previousAttributes[change] = pick(
           previous,
@@ -449,6 +639,46 @@ class Model<
     ) {
       this.previousChangeset = previous;
     }
+  }
+
+  /**
+   * Resolves a UUID or slug for a document, collection, or template. Context
+   * lookups must match the actor’s team and any caller filters.
+   *
+   * @param id the UUID or slug to look up.
+   * @param ctx the authenticated context for a team lookup.
+   * @param where additional filters for a team lookup.
+   * @returns the lookup condition, or undefined for an invalid identifier.
+   */
+  protected static lookupWhere<T>(
+    id: Identifier,
+    ctx?: Context,
+    where?: WhereOptions<T>
+  ) {
+    if (typeof id !== "string") {
+      return;
+    }
+
+    let key: { id: string } | { urlId: string };
+    if (isUUID(id)) {
+      key = { id };
+    } else {
+      const urlId = id.match(UrlHelper.SLUG_URL_REGEX)?.[1];
+      if (!urlId) {
+        return;
+      }
+      key = { urlId };
+    }
+
+    if (!ctx) {
+      return key;
+    }
+
+    return {
+      ...key,
+      teamId: ctx.auth.user.teamId,
+      ...(where && { [Op.and]: [where] }),
+    };
   }
 
   /**

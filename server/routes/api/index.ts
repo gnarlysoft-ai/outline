@@ -1,22 +1,21 @@
-import type { BaseContext } from "koa";
 import Koa from "koa";
 import bodyParser from "koa-body";
-import Router from "koa-router";
-import type { UserAgentContext } from "koa-useragent";
-import userAgent from "koa-useragent";
+import Router from "@koa/router";
 import env from "@server/env";
 import { NotFoundError } from "@server/errors";
-import { apiContext } from "@server/middlewares/apiContext";
+import cleanupMultipartFiles from "@server/middlewares/cleanupMultipartFiles";
 import coalesceBody from "@server/middlewares/coaleseBody";
 import requestContextMiddleware from "@server/middlewares/requestContext";
 import requestTracer from "@server/middlewares/requestTracer";
 import { verifyCSRFToken } from "@server/middlewares/csrf";
+import { userAgent } from "@server/middlewares/userAgent";
 import type { AppState, AppContext } from "@server/types";
 import { Hook, PluginManager } from "@server/utils/PluginManager";
 import apiKeys from "./apiKeys";
 import attachments from "./attachments";
 import auth from "./auth";
 import authenticationProviders from "./authenticationProviders";
+import batch from "./batch";
 import collections from "./collections";
 import comments from "./comments/comments";
 import cron from "./cron";
@@ -51,32 +50,45 @@ import urls from "./urls";
 import userMemberships from "./userMemberships";
 import users from "./users";
 import views from "./views";
+import accessRequests from "./accessRequests";
 
 const api = new Koa<AppState, AppContext>();
 const router = new Router();
 
 // middlewares
 api.use(requestContextMiddleware());
-api.use(
-  bodyParser({
-    multipart: true,
-    formidable: {
-      maxFileSize: Math.max(
-        env.FILE_STORAGE_UPLOAD_MAX_SIZE,
-        env.FILE_STORAGE_IMPORT_MAX_SIZE
-      ),
-      maxFieldsSize: 10 * 1024 * 1024,
-    },
-    jsonLimit: 5 * 1024 * 1024, // 5MB limit for JSON payloads
-  })
+const bodyParserOptions = {
+  multipart: true,
+  formidable: {
+    maxFileSize: Math.max(
+      env.FILE_STORAGE_UPLOAD_MAX_SIZE,
+      env.FILE_STORAGE_IMPORT_MAX_SIZE
+    ),
+    maxFieldsSize: 10 * 1024 * 1024,
+  },
+  jsonLimit: 5 * 1024 * 1024, // 5MB limit for JSON payloads
+};
+const defaultBodyParser = bodyParser(bodyParserOptions);
+
+// Webhook signatures cover the exact bytes sent, so only these routes keep the raw body.
+const webhookBodyParser = bodyParser({
+  ...bodyParserOptions,
+  includeUnparsed: true,
+});
+const webhookPath = /\.webhooks$/;
+
+api.use((ctx, next) =>
+  webhookPath.test(ctx.path)
+    ? webhookBodyParser(ctx, next)
+    : defaultBodyParser(ctx, next)
 );
+api.use(cleanupMultipartFiles());
 api.use(coalesceBody());
-api.use<BaseContext, UserAgentContext>(userAgent);
+api.use(userAgent());
 api.use(requestTracer());
 api.use(apiResponse());
 api.use(apiErrorHandler());
 api.use(editor());
-api.use(apiContext());
 api.use(verifyCSRFToken());
 
 // Register plugin API routes before others to allow for overrides
@@ -87,11 +99,13 @@ PluginManager.getHooks(Hook.API).forEach((hook) =>
 // routes
 router.use("/", auth.routes());
 router.use("/", authenticationProviders.routes());
+router.use("/", batch.routes());
 router.use("/", events.routes());
 router.use("/", users.routes());
 router.use("/", collections.routes());
 router.use("/", comments.routes());
 router.use("/", documents.routes());
+router.use("/", accessRequests.routes());
 router.use("/", emojis.routes());
 router.use("/", pins.routes());
 router.use("/", revisions.routes());
@@ -127,15 +141,11 @@ if (env.isDevelopment) {
   router.use("/", developer.routes());
 }
 
-router.post("*", (ctx) => {
+router.register("{/*path}", ["get", "post"], (ctx) => {
   ctx.throw(NotFoundError("Endpoint not found"));
 });
 
-router.get("*", (ctx) => {
-  ctx.throw(NotFoundError("Endpoint not found"));
-});
-
-// Router is embedded in a Koa application wrapper, because koa-router does not
+// Router is embedded in a Koa application wrapper, because @koa/router does not
 // allow middleware to catch any routes which were not explicitly defined.
 api.use(router.routes());
 api.use(router.allowedMethods());

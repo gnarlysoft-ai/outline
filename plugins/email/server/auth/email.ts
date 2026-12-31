@@ -1,20 +1,22 @@
-import Router from "koa-router";
-import { Client, NotificationEventType } from "@shared/types";
+import Router from "@koa/router";
+import { errToString } from "@shared/utils/error";
+import { Client } from "@shared/types";
 import { parseDomain } from "@shared/utils/domains";
 import InviteAcceptedEmail from "@server/emails/templates/InviteAcceptedEmail";
 import SigninEmail from "@server/emails/templates/SigninEmail";
-import WelcomeEmail from "@server/emails/templates/WelcomeEmail";
 import env from "@server/env";
 import { AuthorizationError } from "@server/errors";
 import Logger from "@server/logging/Logger";
 import { rateLimiter } from "@server/middlewares/rateLimiter";
 import validate from "@server/middlewares/validate";
-import { User, Team } from "@server/models";
-import type { APIContext } from "@server/types";
+import { Event, User, Team } from "@server/models";
+import type { Context } from "@server/types";
 import { RateLimiterStrategy } from "@server/utils/RateLimiter";
 import { VerificationCode } from "@server/utils/VerificationCode";
 import { signIn } from "@server/utils/authentication";
+import { getTokenFromCookie } from "@server/utils/csrf";
 import { getUserForEmailSigninToken } from "@server/utils/jwt";
+import { getTeamFromContext } from "@server/utils/passport";
 import * as T from "./schema";
 import { CSRF } from "@shared/constants";
 
@@ -24,7 +26,7 @@ router.post(
   "email",
   rateLimiter(RateLimiterStrategy.TenPerHour),
   validate(T.EmailSchema),
-  async (ctx: APIContext<T.EmailReq>) => {
+  async (ctx: Context<T.EmailReq>) => {
     const { email, client, preferOTP } = ctx.input.body;
 
     const domain = parseDomain(ctx.request.hostname);
@@ -34,7 +36,7 @@ router.post(
       team = await Team.scope("withAuthenticationProviders").findOne();
     } else if (domain.custom) {
       team = await Team.scope("withAuthenticationProviders").findOne({
-        where: { domain: domain.host },
+        where: { domain: domain.host.toLowerCase() },
       });
     } else if (domain.teamSubdomain) {
       team = await Team.scope("withAuthenticationProviders").findOne({
@@ -97,7 +99,7 @@ router.post(
   }
 );
 
-const emailCallback = async (ctx: APIContext<T.EmailCallbackReq>) => {
+const emailCallback = async (ctx: Context<T.EmailCallbackReq>) => {
   const { query, body } = ctx.input;
   const token = query?.token || body?.token;
   const client = query?.client || body?.client || Client.Web;
@@ -110,7 +112,7 @@ const emailCallback = async (ctx: APIContext<T.EmailCallbackReq>) => {
   // and spending the token before the user clicks on it. Instead we redirect
   // to the same URL with the follow query param added from the client side.
   if (!follow) {
-    const csrfToken = ctx.cookies.get(CSRF.cookieName);
+    const csrfToken = getTokenFromCookie(ctx);
 
     // Parse the current URL to extract existing query parameters
     const url = new URL(ctx.request.href);
@@ -128,35 +130,47 @@ const emailCallback = async (ctx: APIContext<T.EmailCallbackReq>) => {
     return ctx.redirectOnClient(url.toString(), "POST");
   }
 
-  let user!: User;
+  let user: User | null = null;
 
   try {
     if (token) {
       user = await getUserForEmailSigninToken(ctx, token as string);
     } else if (code && email) {
+      const team = await getTeamFromContext(ctx);
+
+      if (!team) {
+        ctx.redirect("/?notice=auth-error&description=Unknown%20team");
+        return;
+      }
+
       user = await User.scope("withTeam").findOne({
-        rejectOnEmpty: true,
         where: {
+          teamId: team.id,
           email: email.trim().toLowerCase(),
         },
       });
 
-      const isValid = await VerificationCode.verify(email, code);
-
-      if (!isValid) {
+      if (!user || !(await VerificationCode.verify(team.id, email, code))) {
         ctx.redirect(`/?notice=invalid-code`);
         return;
       }
 
       // Delete the code after successful verification
-      await VerificationCode.delete(email);
+      await VerificationCode.delete(team.id, email);
     } else {
       ctx.redirect("/?notice=auth-error&description=Missing%20token");
       return;
     }
   } catch (err) {
-    Logger.debug("authentication", err);
-    return ctx.redirect(`/?notice=auth-error&description=${err.message}`);
+    const message = errToString(err);
+    Logger.debug("authentication", message);
+    return ctx.redirect(
+      `/?notice=auth-error&description=${encodeURIComponent(message)}`
+    );
+  }
+
+  if (!user) {
+    return ctx.redirect(`/?notice=invalid-code`);
   }
 
   if (!user.team.emailSigninEnabled) {
@@ -170,15 +184,18 @@ const emailCallback = async (ctx: APIContext<T.EmailCallbackReq>) => {
   }
 
   if (user.isInvited) {
-    await new WelcomeEmail({
-      to: user.email,
-      language: user.language,
-      role: user.role,
-      teamUrl: user.team.url,
-    }).schedule();
+    // The welcome email is sent in response to this event. The browser may have
+    // a session for another user, which must not be used.
+    await Event.create({
+      name: "users.invite_accepted",
+      userId: user.id,
+      actorId: user.id,
+      teamId: user.teamId,
+      ip: ctx.request.ip,
+    });
 
     const inviter = await user.$get("invitedBy");
-    if (inviter?.subscribedToEventType(NotificationEventType.InviteAccepted)) {
+    if (inviter) {
       await new InviteAcceptedEmail({
         to: inviter.email,
         language: inviter.language,
@@ -198,17 +215,14 @@ const emailCallback = async (ctx: APIContext<T.EmailCallbackReq>) => {
     client,
   });
 };
-router.get(
+router.register(
   "email.callback",
-  rateLimiter(RateLimiterStrategy.FivePerMinute),
-  validate(T.EmailCallbackSchema),
-  emailCallback
-);
-router.post(
-  "email.callback",
-  rateLimiter(RateLimiterStrategy.FivePerMinute),
-  validate(T.EmailCallbackSchema),
-  emailCallback
+  ["get", "post"],
+  [
+    rateLimiter(RateLimiterStrategy.FivePerMinute),
+    validate(T.EmailCallbackSchema),
+    emailCallback,
+  ]
 );
 
 export default router;

@@ -1,16 +1,24 @@
-import Router from "koa-router";
+import Router from "@koa/router";
+import { toError } from "@shared/utils/error";
 import { IntegrationService, IntegrationType } from "@shared/types";
+import { ValidationError } from "@server/errors";
 import Logger from "@server/logging/Logger";
 import apexAuthRedirect from "@server/middlewares/apexAuthRedirect";
 import auth from "@server/middlewares/authentication";
 import { transaction } from "@server/middlewares/transaction";
 import validate from "@server/middlewares/validate";
 import { IntegrationAuthentication, Integration } from "@server/models";
-import type { APIContext } from "@server/types";
+import { authorize } from "@server/policies";
+import { afterCommit } from "@server/storage/transaction";
+import type { Context } from "@server/types";
+import { verifyOAuthStateNonce } from "@server/utils/oauth";
 import { Linear } from "../linear";
 import UploadIntegrationLogoTask from "@server/queues/tasks/UploadIntegrationLogoTask";
 import * as T from "./schema";
-import { LinearUtils } from "plugins/linear/shared/LinearUtils";
+import {
+  LinearOAuthNonceCookie,
+  LinearUtils,
+} from "plugins/linear/shared/LinearUtils";
 import { addSeconds } from "date-fns";
 
 const router = new Router();
@@ -31,16 +39,24 @@ router.get(
     getErrorPath: () => LinearUtils.errorUrl("unauthenticated"),
   }),
   transaction(),
-  async (ctx: APIContext<T.LinearCallbackReq>) => {
-    const { code, error } = ctx.input.query;
-    const { user } = ctx.state.auth;
-    const { transaction } = ctx.state;
+  async (ctx: Context<T.LinearCallbackReq>) => {
+    const { code, error, state } = ctx.input.query;
+    const { user } = ctx.auth;
+    const { transaction } = ctx;
 
     // Check error after any sub-domain redirection. Otherwise, the user will be redirected to the root domain.
     if (error) {
       ctx.redirect(LinearUtils.errorUrl(error));
       return;
     }
+
+    const parsedState = LinearUtils.parseState(state);
+    if (!parsedState) {
+      throw ValidationError("Invalid state");
+    }
+
+    verifyOAuthStateNonce(ctx, LinearOAuthNonceCookie, parsedState.nonce);
+    authorize(user, "createIntegration", user.team);
 
     try {
       // validation middleware ensures that code is non-null at this point.
@@ -76,7 +92,7 @@ router.get(
                 id: workspace.id,
                 name: workspace.name,
                 key: workspace.urlKey,
-                logoUrl: workspace.logoUrl,
+                logoUrl: workspace.logoUrl ?? undefined,
               },
             },
           },
@@ -84,18 +100,22 @@ router.get(
         { transaction }
       );
 
-      transaction.afterCommit(async () => {
+      await afterCommit(transaction, async () => {
         if (workspace.logoUrl) {
           await new UploadIntegrationLogoTask().schedule({
             integrationId: integration.id,
             logoUrl: workspace.logoUrl,
+            settingsPath: ["linear", "workspace", "logoUrl"],
           });
         }
       });
 
       ctx.redirect(LinearUtils.successUrl());
     } catch (err) {
-      Logger.error("Encountered error during Linear OAuth callback", err);
+      Logger.error(
+        "Encountered error during Linear OAuth callback",
+        toError(err)
+      );
       ctx.redirect(LinearUtils.errorUrl("unknown"));
     }
   }

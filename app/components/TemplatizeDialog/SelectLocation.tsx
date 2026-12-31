@@ -26,13 +26,8 @@ const SelectLocation = ({ defaultCollectionId, onSelect }: Props) => {
   const can = usePolicy(team);
 
   const { loading, error } = useRequest(
-    useCallback(async () => {
-      if (!collections.isLoaded) {
-        await collections.fetchAll({
-          limit: 100,
-        });
-      }
-    }, [collections])
+    collections.fetchAll.ifNeeded,
+    !collections.fetchAll.query().isComplete
   );
 
   const workspaceOption: Option | null = can.createTemplate
@@ -52,7 +47,7 @@ const SelectLocation = ({ defaultCollectionId, onSelect }: Props) => {
         if (canCollection.createTemplate) {
           memo.push({
             type: "item",
-            label: collection.name,
+            label: collection.displayName,
             value: collection.id,
             icon: <CollectionIcon collection={collection} />,
           });
@@ -77,7 +72,7 @@ const SelectLocation = ({ defaultCollectionId, onSelect }: Props) => {
   );
 
   if (error) {
-    toast.error(t("Collections could not be loaded, please reload the app"));
+    toast.error(t("Collections could not be loaded – please reload the app"));
   }
 
   if (loading || !options.length) {

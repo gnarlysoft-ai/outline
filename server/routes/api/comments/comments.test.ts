@@ -1,6 +1,15 @@
+import { Node } from "prosemirror-model";
+import { prosemirrorToYDoc } from "y-prosemirror";
+import * as Y from "yjs";
 import type { ProsemirrorData, ReactionSummary } from "@shared/types";
 import { CommentStatusFilter } from "@shared/types";
-import { Comment, Reaction } from "@server/models";
+import { CommentValidation } from "@shared/validations";
+import { ProsemirrorHelper as SharedProsemirrorHelper } from "@shared/utils/ProsemirrorHelper";
+import documentCollaborativeUpdater from "@server/commands/documentCollaborativeUpdater";
+import { schema } from "@server/editor";
+import { Comment, Document, Reaction } from "@server/models";
+import { DocumentHelper } from "@server/models/helpers/DocumentHelper";
+import FileStorage from "@server/storage/files";
 import {
   buildAdmin,
   buildCollection,
@@ -11,6 +20,7 @@ import {
   buildResolvedComment,
   buildTeam,
   buildUser,
+  buildViewer,
 } from "@server/test/factories";
 import { getTestServer } from "@server/test/support";
 
@@ -36,9 +46,8 @@ describe("#comments.info", () => {
       userId: user2.id,
       documentId: document.id,
     });
-    const res = await server.post("/api/comments.info", {
+    const res = await server.post("/api/comments.info", user, {
       body: {
-        token: user.getJwtToken(),
         id: comment.id,
       },
     });
@@ -65,9 +74,8 @@ describe("#comments.info", () => {
       userId: user2.id,
       documentId: document.id,
     });
-    const res = await server.post("/api/comments.info", {
+    const res = await server.post("/api/comments.info", user, {
       body: {
-        token: user.getJwtToken(),
         id: comment.id,
       },
     });
@@ -111,9 +119,8 @@ describe("#comments.info", () => {
     } as ProsemirrorData;
     await document.update({ content });
 
-    const res = await server.post("/api/comments.info", {
+    const res = await server.post("/api/comments.info", user, {
       body: {
-        token: user.getJwtToken(),
         id: comment.id,
         includeAnchorText: true,
       },
@@ -154,9 +161,8 @@ describe("#comments.info", () => {
     } as ProsemirrorData;
     await document.update({ content });
 
-    const res = await server.post("/api/comments.info", {
+    const res = await server.post("/api/comments.info", user, {
       body: {
-        token: user.getJwtToken(),
         id: comment.id,
         includeAnchorText: true,
       },
@@ -187,14 +193,15 @@ describe("#comments.list", () => {
     const comment = await buildComment({
       userId: user.id,
       documentId: document.id,
+      createdAt: new Date(Date.now() - 1000),
     });
     await buildResolvedComment(user, {
       userId: user.id,
       documentId: document.id,
+      createdAt: new Date(),
     });
-    const res = await server.post("/api/comments.list", {
+    const res = await server.post("/api/comments.list", user, {
       body: {
-        token: user.getJwtToken(),
         documentId: document.id,
       },
     });
@@ -220,10 +227,12 @@ describe("#comments.list", () => {
     const commentOne = await buildComment({
       userId: user.id,
       documentId: document.id,
+      createdAt: new Date(Date.now() - 1000),
     });
     const commentTwo = await buildResolvedComment(user, {
       userId: user.id,
       documentId: document.id,
+      createdAt: new Date(),
     });
     const content = {
       type: "doc",
@@ -242,9 +251,8 @@ describe("#comments.list", () => {
     } as ProsemirrorData;
     await document.update({ content });
 
-    const res = await server.post("/api/comments.list", {
+    const res = await server.post("/api/comments.list", user, {
       body: {
-        token: user.getJwtToken(),
         documentId: document.id,
         includeAnchorText: true,
         sort: "createdAt",
@@ -277,9 +285,8 @@ describe("#comments.list", () => {
       userId: user.id,
       documentId: document.id,
     });
-    const res = await server.post("/api/comments.list", {
+    const res = await server.post("/api/comments.list", user, {
       body: {
-        token: user.getJwtToken(),
         collectionId: collection.id,
       },
     });
@@ -291,6 +298,29 @@ describe("#comments.list", () => {
     expect(body.policies.length).toEqual(1);
     expect(body.policies[0].abilities.read).toBeTruthy();
     expect(body.pagination.total).toEqual(1);
+  });
+
+  it("should not return comments in a private collection for an admin who is not a member", async () => {
+    const admin = await buildAdmin();
+    const collection = await buildCollection({
+      teamId: admin.teamId,
+      permission: null,
+    });
+    const document = await buildDocument({
+      teamId: admin.teamId,
+      collectionId: collection.id,
+    });
+    await buildComment({
+      userId: document.createdById,
+      documentId: document.id,
+    });
+    const res = await server.post("/api/comments.list", admin, {
+      body: {
+        collectionId: collection.id,
+      },
+    });
+
+    expect(res.status).toEqual(403);
   });
 
   it("should return unresolved comments for a parentCommentId", async () => {
@@ -309,9 +339,8 @@ describe("#comments.list", () => {
       documentId: document.id,
       parentCommentId: comment.id,
     });
-    const res = await server.post("/api/comments.list", {
+    const res = await server.post("/api/comments.list", user, {
       body: {
-        token: user.getJwtToken(),
         parentCommentId: comment.id,
       },
     });
@@ -340,9 +369,8 @@ describe("#comments.list", () => {
       userId: user.id,
       documentId: document.id,
     });
-    const res = await server.post("/api/comments.list", {
+    const res = await server.post("/api/comments.list", user, {
       body: {
-        token: user.getJwtToken(),
         documentId: document.id,
         statusFilter: [CommentStatusFilter.Resolved],
       },
@@ -388,18 +416,14 @@ describe("#comments.list", () => {
       userId: user.id,
       documentId: document2.id,
     });
-    const res = await server.post("/api/comments.list", {
-      body: {
-        token: user.getJwtToken(),
-      },
-    });
+    const res = await server.post("/api/comments.list", user);
     const body = await res.json();
 
     expect(res.status).toEqual(200);
     expect(body.data.length).toEqual(2);
-    expect([body.data[0].id, body.data[1].id].sort()).toEqual(
-      [comment1.id, comment2.id].sort()
-    );
+    expect(
+      [body.data[0].id, body.data[1].id].sort((a, b) => a.localeCompare(b))
+    ).toEqual([comment1.id, comment2.id].sort((a, b) => a.localeCompare(b)));
     expect(body.policies.length).toEqual(2);
     expect(body.policies[0].abilities.read).toBeTruthy();
     expect(body.policies[1].abilities.read).toBeTruthy();
@@ -423,9 +447,8 @@ describe("#comments.list", () => {
       reactions,
     });
 
-    const res = await server.post("/api/comments.list", {
+    const res = await server.post("/api/comments.list", user, {
       body: {
-        token: user.getJwtToken(),
         documentId: document.id,
       },
     });
@@ -462,9 +485,8 @@ describe("#comments.create", () => {
       documentId: document.id,
     });
 
-    const res = await server.post("/api/comments.create", {
+    const res = await server.post("/api/comments.create", user, {
       body: {
-        token: user.getJwtToken(),
         documentId: document.id,
         data: comment.data,
       },
@@ -479,6 +501,81 @@ describe("#comments.create", () => {
     expect(body.policies[0].abilities.delete).toBeTruthy();
   });
 
+  const images = Array.from(
+    { length: CommentValidation.maxImages + 1 },
+    (_, i) => `![](https://example.com/${i}.png)`
+  );
+
+  it.each([
+    ["inline", images.join(" ")],
+    [
+      "in a table",
+      [
+        "| `a |",
+        "|---|",
+        ...images.map((image) => `| ${image} |`),
+        "| b` |",
+      ].join("\n"),
+    ],
+  ])(
+    "should not allow more than the maximum number of images %s",
+    async (_, text) => {
+      const user = await buildUser();
+      const document = await buildDocument({
+        userId: user.id,
+        teamId: user.teamId,
+      });
+      const storeFromUrl = vi
+        .spyOn(FileStorage, "storeFromUrl")
+        .mockResolvedValue(undefined);
+
+      const res = await server.post("/api/comments.create", user, {
+        body: {
+          documentId: document.id,
+          text,
+        },
+      });
+      const body = await res.json();
+
+      expect(res.status).toEqual(400);
+      expect(body.message).toContain(
+        `Comment must not have more than ${CommentValidation.maxImages} images`
+      );
+      expect(storeFromUrl).not.toHaveBeenCalled();
+      storeFromUrl.mockRestore();
+    }
+  );
+
+  it("should not allow replying to a reply", async () => {
+    const team = await buildTeam();
+    const user = await buildUser({ teamId: team.id });
+    const document = await buildDocument({
+      userId: user.id,
+      teamId: user.teamId,
+    });
+    const thread = await buildComment({
+      userId: user.id,
+      documentId: document.id,
+    });
+    const reply = await buildComment({
+      userId: user.id,
+      documentId: document.id,
+      parentCommentId: thread.id,
+    });
+
+    const res = await server.post("/api/comments.create", user, {
+      body: {
+        documentId: document.id,
+        parentCommentId: reply.id,
+        data: thread.data,
+      },
+    });
+    const body = await res.json();
+
+    expect(res.status).toEqual(400);
+    expect(body.message).toEqual("Cannot reply to a reply");
+  });
+
   it("should create a comment from markdown text", async () => {
     const team = await buildTeam();
     const user = await buildUser({ teamId: team.id });
@@ -489,9 +586,8 @@ describe("#comments.create", () => {
 
     const text = "test\n\n- list item 1\n- list item 2";
 
-    const res = await server.post("/api/comments.create", {
+    const res = await server.post("/api/comments.create", user, {
       body: {
-        token: user.getJwtToken(),
         documentId: document.id,
         text,
       },
@@ -513,17 +609,15 @@ describe("#comments.create", () => {
       teamId: user.teamId,
     });
 
-    const res = await server.post("/api/comments.create", {
+    const res = await server.post("/api/comments.create", user, {
       body: {
-        token: user.getJwtToken(),
         documentId: document.id,
         data: null,
       },
     });
 
-    const anotherRes = await server.post("/api/comments.create", {
+    const anotherRes = await server.post("/api/comments.create", user, {
       body: {
-        token: user.getJwtToken(),
         documentId: document.id,
         data: {
           type: "doc",
@@ -544,9 +638,8 @@ describe("#comments.create", () => {
       teamId: user.teamId,
     });
 
-    const res = await server.post("/api/comments.create", {
+    const res = await server.post("/api/comments.create", user, {
       body: {
-        token: user.getJwtToken(),
         documentId: document.id,
         data: {
           type: "doc",
@@ -571,9 +664,8 @@ describe("#comments.create", () => {
       teamId: user.teamId,
     });
 
-    const res = await server.post("/api/comments.create", {
+    const res = await server.post("/api/comments.create", user, {
       body: {
-        token: user.getJwtToken(),
         documentId: document.id,
         data: {
           type: "doc",
@@ -606,9 +698,8 @@ describe("#comments.create", () => {
       teamId: user.teamId,
     });
 
-    const res = await server.post("/api/comments.create", {
+    const res = await server.post("/api/comments.create", user, {
       body: {
-        token: user.getJwtToken(),
         documentId: document.id,
         data: {
           type: "doc",
@@ -641,9 +732,8 @@ describe("#comments.create", () => {
       teamId: user.teamId,
     });
 
-    const res = await server.post("/api/comments.create", {
+    const res = await server.post("/api/comments.create", user, {
       body: {
-        token: user.getJwtToken(),
         documentId: document.id,
         data: {
           type: "nonsense",
@@ -662,9 +752,8 @@ describe("#comments.create", () => {
       teamId: user.teamId,
     });
 
-    const res = await server.post("/api/comments.create", {
+    const res = await server.post("/api/comments.create", user, {
       body: {
-        token: user.getJwtToken(),
         documentId: document.id,
         data: {
           type: "doc",
@@ -690,9 +779,8 @@ describe("#comments.create", () => {
       teamId: user.teamId,
     });
 
-    const res = await server.post("/api/comments.create", {
+    const res = await server.post("/api/comments.create", user, {
       body: {
-        token: user.getJwtToken(),
         documentId: document.id,
         data: {
           type: "doc",
@@ -728,9 +816,8 @@ describe("#comments.create", () => {
       teamId: user.teamId,
     });
 
-    const res = await server.post("/api/comments.create", {
+    const res = await server.post("/api/comments.create", user, {
       body: {
-        token: user.getJwtToken(),
         documentId: document.id,
         data: {
           type: "doc",
@@ -756,7 +843,7 @@ describe("#comments.create", () => {
     });
 
     expect(res.status).toEqual(200);
-    expect(res.json()).resolves.toMatchObject({
+    await expect(res.json()).resolves.toMatchObject({
       data: {
         data: {
           content: [
@@ -769,6 +856,262 @@ describe("#comments.create", () => {
           ],
         },
       },
+    });
+  });
+
+  describe("anchoring", () => {
+    const imageAttrs = { src: "https://example.com/a.png" };
+    const documentContent = {
+      type: "doc",
+      content: [
+        {
+          type: "paragraph",
+          content: [{ type: "text", text: "The quick brown fox" }],
+        },
+        {
+          type: "paragraph",
+          content: [{ type: "image", attrs: imageAttrs }],
+        },
+      ],
+    } as ProsemirrorData;
+
+    const buildAnchorableDocument = async (overrides: {
+      userId: string;
+      teamId: string;
+    }) => {
+      const doc = Node.fromJSON(schema, documentContent);
+      const ydoc = prosemirrorToYDoc(doc, "default");
+      return buildDocument({
+        ...overrides,
+        content: documentContent,
+        state: Buffer.from(Y.encodeStateAsUpdate(ydoc)),
+      });
+    };
+
+    const imageNodeId = () =>
+      SharedProsemirrorHelper.getNodeHash(
+        Node.fromJSON(schema, documentContent).child(1).child(0)
+      );
+
+    it("should create a comment anchored to a node", async () => {
+      const team = await buildTeam();
+      const user = await buildUser({ teamId: team.id });
+      const document = await buildAnchorableDocument({
+        userId: user.id,
+        teamId: user.teamId,
+      });
+
+      const res = await server.post("/api/comments.create", user, {
+        body: {
+          documentId: document.id,
+          text: "comment on image",
+          anchorNodeId: imageNodeId(),
+        },
+      });
+      const body = await res.json();
+
+      expect(res.status).toEqual(200);
+
+      const updated = await Document.findByPk(document.id, {
+        userId: user.id,
+      });
+      const image = DocumentHelper.toProsemirror(updated!).child(1).child(0);
+      expect(image.attrs.marks).toEqual([
+        {
+          type: "comment",
+          attrs: {
+            id: body.data.id,
+            userId: user.id,
+            draft: false,
+            resolved: false,
+          },
+        },
+      ]);
+    });
+
+    it("should allow a viewer to create an anchored comment", async () => {
+      const team = await buildTeam();
+      const author = await buildUser({ teamId: team.id });
+      const viewer = await buildViewer({ teamId: team.id });
+      const document = await buildAnchorableDocument({
+        userId: author.id,
+        teamId: team.id,
+      });
+
+      const res = await server.post("/api/comments.create", viewer, {
+        body: {
+          documentId: document.id,
+          text: "viewer comment",
+          anchorText: "brown fox",
+        },
+      });
+
+      expect(res.status).toEqual(200);
+    });
+
+    it("should not update the document updatedAt timestamp when anchoring", async () => {
+      const team = await buildTeam();
+      const user = await buildUser({ teamId: team.id });
+      const document = await buildAnchorableDocument({
+        userId: user.id,
+        teamId: user.teamId,
+      });
+      const updatedAt = document.updatedAt;
+
+      const res = await server.post("/api/comments.create", user, {
+        body: {
+          documentId: document.id,
+          text: "comment",
+          anchorText: "brown fox",
+        },
+      });
+
+      expect(res.status).toEqual(200);
+      await document.reload();
+      expect(document.updatedAt).toEqual(updatedAt);
+    });
+
+    it("should not register an edit when the collaboration server persists after anchoring", async () => {
+      const team = await buildTeam();
+      const user = await buildUser({ teamId: team.id });
+      const document = await buildAnchorableDocument({
+        userId: user.id,
+        teamId: user.teamId,
+      });
+
+      const res = await server.post("/api/comments.create", user, {
+        body: {
+          documentId: document.id,
+          text: "comment",
+          anchorText: "brown fox",
+        },
+      });
+      expect(res.status).toEqual(200);
+
+      // Simulate the collaboration server persisting the session after it has
+      // merged the server-applied comment mark — no further edits were made,
+      // so the document must not be marked as updated.
+      const updated = await Document.findByPk(document.id, {
+        userId: user.id,
+        includeState: true,
+      });
+      const updatedAt = updated!.updatedAt;
+      const ydoc = new Y.Doc();
+      Y.applyUpdate(ydoc, updated!.state!);
+
+      await documentCollaborativeUpdater({
+        documentId: document.id,
+        stateGeneration: 0,
+        ydoc,
+        collaborators: { ids: [user.id] },
+        isLastConnection: true,
+        clientVersion: null,
+      });
+
+      await document.reload();
+      expect(document.updatedAt).toEqual(updatedAt);
+    });
+
+    it("should not allow both anchorText and anchorNodeId", async () => {
+      const team = await buildTeam();
+      const user = await buildUser({ teamId: team.id });
+      const document = await buildAnchorableDocument({
+        userId: user.id,
+        teamId: user.teamId,
+      });
+
+      const res = await server.post("/api/comments.create", user, {
+        body: {
+          documentId: document.id,
+          text: "comment",
+          anchorText: "brown fox",
+          anchorNodeId: imageNodeId(),
+        },
+      });
+
+      expect(res.status).toEqual(400);
+    });
+
+    it("should error when no node matches the anchorNodeId", async () => {
+      const team = await buildTeam();
+      const user = await buildUser({ teamId: team.id });
+      const document = await buildAnchorableDocument({
+        userId: user.id,
+        teamId: user.teamId,
+      });
+
+      const res = await server.post("/api/comments.create", user, {
+        body: {
+          documentId: document.id,
+          text: "comment",
+          anchorNodeId: "unknown-hash",
+        },
+      });
+      const body = await res.json();
+
+      expect(res.status).toEqual(400);
+      expect(body.message).toEqual(
+        "anchorNodeId was not found in the document"
+      );
+    });
+
+    it("should create state when the document has no collaborative state", async () => {
+      const team = await buildTeam();
+      const user = await buildUser({ teamId: team.id });
+      const document = await buildDocument({
+        userId: user.id,
+        teamId: user.teamId,
+        content: documentContent,
+      });
+      expect(document.state).toBeFalsy();
+
+      const res = await server.post("/api/comments.create", user, {
+        body: {
+          documentId: document.id,
+          text: "comment",
+          anchorText: "brown fox",
+        },
+      });
+      const body = await res.json();
+
+      expect(res.status).toEqual(200);
+
+      const updated = await Document.findByPk(document.id, {
+        userId: user.id,
+        includeState: true,
+      });
+      expect(updated!.state).toBeTruthy();
+
+      expect(
+        SharedProsemirrorHelper.getComments(
+          DocumentHelper.toProsemirror(updated!)
+        )
+      ).toMatchObject([
+        { id: body.data.id, userId: user.id, text: "brown fox" },
+      ]);
+    });
+
+    it("should error when the anchor node is not in a document without state", async () => {
+      const team = await buildTeam();
+      const user = await buildUser({ teamId: team.id });
+      const document = await buildDocument({
+        userId: user.id,
+        teamId: user.teamId,
+      });
+
+      const res = await server.post("/api/comments.create", user, {
+        body: {
+          documentId: document.id,
+          text: "comment",
+          anchorNodeId: imageNodeId(),
+        },
+      });
+      const body = await res.json();
+
+      expect(res.status).toEqual(400);
+      expect(body.message).toEqual(
+        "anchorNodeId was not found in the document"
+      );
     });
   });
 });
@@ -794,9 +1137,8 @@ describe("#comments.update", () => {
       documentId: document.id,
     });
 
-    const res = await server.post("/api/comments.update", {
+    const res = await server.post("/api/comments.update", user, {
       body: {
-        token: user.getJwtToken(),
         id: comment.id,
         data: comment.data,
       },
@@ -823,9 +1165,8 @@ describe("#comments.update", () => {
       documentId: document.id,
     });
 
-    const res = await server.post("/api/comments.update", {
+    const res = await server.post("/api/comments.update", user, {
       body: {
-        token: user.getJwtToken(),
         id: comment.id,
         data: {
           type: "doc",
@@ -837,6 +1178,55 @@ describe("#comments.update", () => {
             },
           ],
         },
+      },
+    });
+
+    expect(res.status).toEqual(400);
+  });
+
+  it("should allow updating a comment with text", async () => {
+    const team = await buildTeam();
+    const user = await buildUser({ teamId: team.id });
+    const document = await buildDocument({
+      userId: user.id,
+      teamId: user.teamId,
+    });
+    const comment = await buildComment({
+      userId: user.id,
+      documentId: document.id,
+    });
+
+    const res = await server.post("/api/comments.update", user, {
+      body: {
+        id: comment.id,
+        text: "Updated **text**",
+      },
+    });
+    const body = await res.json();
+
+    expect(res.status).toEqual(200);
+    expect(body.data.data.content[0].content[0].text).toEqual("Updated ");
+    expect(body.data.data.content[0].content[1].text).toEqual("text");
+    expect(body.data.data.content[0].content[1].marks[0].type).toEqual(
+      "strong"
+    );
+  });
+
+  it("should require one of data or text", async () => {
+    const team = await buildTeam();
+    const user = await buildUser({ teamId: team.id });
+    const document = await buildDocument({
+      userId: user.id,
+      teamId: user.teamId,
+    });
+    const comment = await buildComment({
+      userId: user.id,
+      documentId: document.id,
+    });
+
+    const res = await server.post("/api/comments.update", user, {
+      body: {
+        id: comment.id,
       },
     });
 
@@ -865,9 +1255,8 @@ describe("#comments.resolve", () => {
       documentId: document.id,
     });
 
-    const res = await server.post("/api/comments.resolve", {
+    const res = await server.post("/api/comments.resolve", user, {
       body: {
-        token: user.getJwtToken(),
         id: comment.id,
       },
     });
@@ -905,9 +1294,8 @@ describe("#comments.resolve", () => {
       parentCommentId: parentComment.id,
     });
 
-    const res = await server.post("/api/comments.resolve", {
+    const res = await server.post("/api/comments.resolve", user, {
       body: {
-        token: user.getJwtToken(),
         id: comment.id,
       },
     });
@@ -936,9 +1324,8 @@ describe("#comments.unresolve", () => {
       documentId: document.id,
     });
 
-    const res = await server.post("/api/comments.unresolve", {
+    const res = await server.post("/api/comments.unresolve", user, {
       body: {
-        token: user.getJwtToken(),
         id: comment.id,
       },
     });
@@ -978,9 +1365,8 @@ describe("#comments.add_reaction", () => {
       documentId: document.id,
     });
 
-    const res = await server.post("/api/comments.add_reaction", {
+    const res = await server.post("/api/comments.add_reaction", user, {
       body: {
-        token: user.getJwtToken(),
         id: comment.id,
         emoji: "😄",
       },
@@ -1014,9 +1400,8 @@ describe("#comments.add_reaction", () => {
       reactions: [{ emoji: "😄", userIds: ["test-user"] }],
     });
 
-    const res = await server.post("/api/comments.add_reaction", {
+    const res = await server.post("/api/comments.add_reaction", user, {
       body: {
-        token: user.getJwtToken(),
         id: comment.id,
         emoji: "😄",
       },
@@ -1053,9 +1438,8 @@ describe("#comments.add_reaction", () => {
       createdById: user.id,
     });
 
-    const res = await server.post("/api/comments.add_reaction", {
+    const res = await server.post("/api/comments.add_reaction", user, {
       body: {
-        token: user.getJwtToken(),
         id: comment.id,
         emoji: emoji.id,
       },
@@ -1092,9 +1476,8 @@ describe("#comments.add_reaction", () => {
       teamId: otherTeam.id,
     });
 
-    const res = await server.post("/api/comments.add_reaction", {
+    const res = await server.post("/api/comments.add_reaction", user, {
       body: {
-        token: user.getJwtToken(),
         id: comment.id,
         emoji: emoji.id,
       },
@@ -1132,9 +1515,8 @@ describe("#comments.remove_reaction", () => {
       { hooks: false }
     );
 
-    const res = await server.post("/api/comments.remove_reaction", {
+    const res = await server.post("/api/comments.remove_reaction", user, {
       body: {
-        token: user.getJwtToken(),
         id: comment.id,
         emoji: "😄",
       },
@@ -1174,9 +1556,8 @@ describe("#comments.remove_reaction", () => {
       { hooks: false }
     );
 
-    const res = await server.post("/api/comments.remove_reaction", {
+    const res = await server.post("/api/comments.remove_reaction", user, {
       body: {
-        token: user.getJwtToken(),
         id: comment.id,
         emoji: "😄",
       },

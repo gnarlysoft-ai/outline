@@ -1,5 +1,6 @@
-import * as VisuallyHidden from "@radix-ui/react-visually-hidden";
+import * as VisuallyHidden from "radix-ui/visually-hidden";
 import { v4 as uuidv4 } from "uuid";
+import type { Transition } from "framer-motion";
 import { m } from "framer-motion";
 import { action } from "mobx";
 import { observer } from "mobx-react";
@@ -8,6 +9,7 @@ import * as React from "react";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
 import { useTheme } from "styled-components";
+import { parseReactionShorthand } from "@shared/editor/lib/emoji";
 import type { ProsemirrorData } from "@shared/types";
 import { getEventFiles } from "@shared/utils/files";
 import { AttachmentValidation, CommentValidation } from "@shared/validations";
@@ -24,7 +26,7 @@ import useOnClickOutside from "~/hooks/useOnClickOutside";
 import useStores from "~/hooks/useStores";
 import { Bubble } from "./CommentThreadItem";
 import { HighlightedText } from "./HighlightText";
-import lazyWithRetry from "~/utils/lazyWithRetry";
+import lazyWithRetry from "@shared/utils/lazyWithRetry";
 import { mergeRefs } from "react-merge-refs";
 import { HStack } from "~/components/primitives/HStack";
 
@@ -51,14 +53,18 @@ type Props = {
   animatePresence?: boolean;
   /** Text to highlight at the top of the comment */
   highlightedText?: string;
-  /** The text direction of the editor */
-  dir?: "rtl" | "ltr";
   /** Callback when the editor is focused */
   onFocus?: () => void;
   /** Callback when the editor is blurred */
   onBlur?: () => void;
   /** Callback when user presses up arrow at the start of the editor */
   onUpArrowAtStart?: () => void;
+  /**
+   * Callback invoked when a new top-level comment is about to be created,
+   * just before it is added to the store. Receives the comment model, which
+   * may be modified, e.g. to set a pending anchor before submission.
+   */
+  onBeforeCreate?: (comment: Comment) => void;
 };
 
 function CommentForm({
@@ -70,12 +76,12 @@ function CommentForm({
   onFocus,
   onBlur,
   onUpArrowAtStart,
+  onBeforeCreate,
   autoFocus,
   standalone,
   placeholder,
   animatePresence,
   highlightedText,
-  dir,
   ...rest
 }: Props) {
   const { editor } = useDocumentContext();
@@ -103,6 +109,11 @@ function CommentForm({
 
   useOnClickOutside(formRef, reset);
 
+  React.useEffect(() => {
+    window.addEventListener("beforeunload", reset);
+    return () => window.removeEventListener("beforeunload", reset);
+  }, [reset]);
+
   const handleCreateComment = action(async (event: React.FormEvent) => {
     event.preventDefault();
 
@@ -127,7 +138,11 @@ function CommentForm({
       .save({
         documentId,
         data: draft,
+        ...thread?.pendingAnchor,
       })
+      // Note: pendingAnchor is intentionally kept after saving — it continues
+      // to provide the highlighted snippet until the server-applied mark
+      // arrives through the collaboration sync.
       .then(() => onSubmit?.())
       .catch(() => {
         onSaveDraft(commentDraft);
@@ -137,7 +152,12 @@ function CommentForm({
         toast.error(t("Error creating comment"));
       });
 
-    // optimistically update the comment model
+    // optimistically update the comment model. Setting the data here, rather
+    // than waiting for save() to resolve, avoids a frame where the rendered
+    // comment is empty before the saved data is applied.
+    if (draft) {
+      comment.data = draft;
+    }
     comment.isNew = false;
     comment.createdById = user.id;
     comment.createdBy = user;
@@ -147,6 +167,30 @@ function CommentForm({
     event.preventDefault();
     if (!draft) {
       return;
+    }
+
+    // "+:emoji:" shorthand: react to the comment above instead of replying.
+    if (thread && !thread.isNew) {
+      const emoji = parseReactionShorthand(draft);
+      if (emoji) {
+        const target = comments
+          .inThread(thread.id)
+          .filter((comment) => !comment.isNew)
+          .pop();
+
+        if (target) {
+          onSaveDraft(undefined);
+          setForceRender((s) => ++s);
+          void target.addReaction({ emoji, user });
+          onSubmit?.();
+
+          // re-focus the comment editor
+          setTimeout(() => {
+            editorRef.current?.focusAtStart();
+          }, 0);
+          return;
+        }
+      }
     }
 
     const commentDraft = draft;
@@ -165,10 +209,18 @@ function CommentForm({
     );
 
     comment.id = uuidv4();
+    if (!thread) {
+      onBeforeCreate?.(comment);
+    }
     comments.add(comment);
 
     comment
-      .save()
+      .save({
+        documentId,
+        parentCommentId: thread?.id,
+        data: draft,
+        ...comment.pendingAnchor,
+      })
       .then(() => onSubmit?.())
       .catch(() => {
         onSaveDraft(commentDraft);
@@ -252,43 +304,48 @@ function CommentForm({
 
   // Focus the editor when it's a new comment just mounted
   const handleMounted = React.useCallback(
-    (ref) => {
+    (ref: SharedEditor | null) => {
       if (autoFocus && ref && !hasFocusedOnMount.current) {
-        ref.focusAtStart();
+        if (!draft) {
+          ref.focusAtStart();
+        }
         hasFocusedOnMount.current = true;
       }
     },
-    [autoFocus]
+    [autoFocus, draft]
   );
 
   const presence = animatePresence
     ? {
         initial: {
           opacity: 0,
-          marginBottom: -100,
+          y: 10,
         },
         animate: {
           opacity: 1,
-          marginBottom: 0,
+          y: 0,
           transition: {
-            type: "spring",
-            bounce: 0.1,
-          },
+            duration: 0.2,
+            ease: "easeOut",
+          } satisfies Transition,
         },
         exit: {
           opacity: 0,
-          marginBottom: -100,
-          scale: 0.98,
+          y: 10,
+          transition: {
+            duration: 0.2,
+            ease: "easeOut",
+          } satisfies Transition,
         },
       }
     : {};
 
   return (
     <m.form
-      ref={formRef}
-      onSubmit={thread?.isNew ? handleCreateComment : handleCreateReply}
       {...presence}
       {...rest}
+      ref={formRef}
+      onSubmit={thread?.isNew ? handleCreateComment : handleCreateReply}
     >
       <VisuallyHidden.Root>
         <input
@@ -299,8 +356,19 @@ function CommentForm({
           tabIndex={-1}
         />
       </VisuallyHidden.Root>
-      <Flex gap={8} align="flex-start" reverse={dir === "rtl"}>
-        <Avatar model={user} size={24} style={{ marginTop: 8 }} />
+      <Flex gap={8} align="flex-start">
+        {standalone ? (
+          <m.div
+            style={{ marginTop: 8 }}
+            initial={{ opacity: 0, y: 6 }}
+            animate={{ opacity: 1, y: 0 }}
+            transition={{ duration: 0.3, ease: "easeOut" }}
+          >
+            <Avatar model={user} size={24} />
+          </m.div>
+        ) : (
+          <Avatar model={user} size={24} style={{ marginTop: 8 }} />
+        )}
         <Bubble
           gap={10}
           onClick={handleClickPadding}
@@ -334,7 +402,7 @@ function CommentForm({
             />
           </React.Suspense>
           {(inputFocused || draft) && (
-            <Flex justify="space-between" reverse={dir === "rtl"} gap={8}>
+            <Flex justify="space-between" gap={8}>
               <HStack>
                 <ButtonSmall type="submit" borderOnHover>
                   {thread && !thread.isNew ? t("Reply") : t("Post")}
@@ -343,7 +411,7 @@ function CommentForm({
                   {t("Cancel")}
                 </ButtonSmall>
               </HStack>
-              <Tooltip content={t("Upload image")} placement="top">
+              <Tooltip content={t("Upload image")}>
                 <NudeButton onClick={handleImageUpload}>
                   <ImageIcon color={theme.textTertiary} />
                 </NudeButton>

@@ -1,4 +1,4 @@
-import * as VisuallyHidden from "@radix-ui/react-visually-hidden";
+import * as VisuallyHidden from "radix-ui/visually-hidden";
 import { QuestionMarkIcon } from "outline-icons";
 import * as React from "react";
 import styled from "styled-components";
@@ -21,6 +21,7 @@ import {
   InputSelectContent,
   InputSelectItem,
   InputSelectSeparator,
+  InputSelectHeading,
   InputSelectTrigger,
   type TriggerButtonProps,
 } from "./primitives/InputSelect";
@@ -33,6 +34,13 @@ import {
 type Separator = {
   /* Denotes a horizontal divider line to be rendered in the menu, */
   type: "separator";
+};
+
+type Heading = {
+  /* Denotes a non-selectable heading rendered above a group of options. */
+  type: "heading";
+  /* Text shown as the heading label. */
+  label: string;
 };
 
 export type Item = {
@@ -48,7 +56,7 @@ export type Item = {
   icon?: React.ReactElement;
 };
 
-export type Option = Item | Separator;
+export type Option = Item | Separator | Heading;
 
 type Props = Omit<React.HTMLAttributes<HTMLButtonElement>, "onChange"> & {
   /* Options to display in the select menu. */
@@ -60,234 +68,278 @@ type Props = Omit<React.HTMLAttributes<HTMLButtonElement>, "onChange"> & {
   /* Label for the select menu. */
   label: string;
   /* When true, label is hidden in an accessible manner. */
-  hideLabel?: boolean;
+  labelHidden?: boolean;
   /* When true, menu is disabled. */
   disabled?: boolean;
   /* When true, width of the menu trigger is restricted. Otherwise, takes up the full width of parent. */
   short?: boolean;
   /** Display a tooltip with the descriptive help text about the select menu. */
   help?: string;
+  /** Render function to override the selected value shown in the trigger. Receives the currently selected option, or undefined when none is selected. */
+  displayValue?: (selectedOption: Item | undefined) => React.ReactNode;
+  /** Called when the menu closes and focus would return to the trigger. Call preventDefault on the event to focus another element. */
+  onCloseAutoFocus?: (event: Event) => void;
+  ref?: React.Ref<HTMLButtonElement>;
 } & TriggerButtonProps;
 
-export const InputSelect = React.forwardRef<HTMLButtonElement, Props>(
-  (props, ref) => {
-    const {
-      options,
-      value,
-      onChange,
-      label,
-      hideLabel,
-      short,
-      help,
-      ...triggerProps
-    } = props;
+export function InputSelect(props: Props) {
+  const {
+    ref,
+    options,
+    value,
+    onChange,
+    label,
+    labelHidden,
+    short,
+    help,
+    displayValue,
+    onCloseAutoFocus,
+    ...triggerProps
+  } = props;
 
-    const [localValue, setLocalValue] = React.useState(value);
-    const [open, setOpen] = React.useState(false);
+  const [localValue, setLocalValue] = React.useState(value);
+  const [open, setOpen] = React.useState(false);
 
-    const contentRef =
-      React.useRef<React.ElementRef<typeof InputSelectContent>>(null);
+  const contentRef =
+    React.useRef<React.ComponentRef<typeof InputSelectContent>>(null);
 
-    const isMobile = useMobile();
+  const isMobile = useMobile();
 
-    const placeholder = `Select a ${label.toLowerCase()}`;
-    const optionsHaveIcon = options.some(
-      (opt) => opt.type === "item" && !!opt.icon
-    );
+  const placeholder = `Select a ${label.toLowerCase()}`;
+  const optionsHaveIcon = options.some(
+    (opt) => opt.type === "item" && !!opt.icon
+  );
 
-    const renderOption = React.useCallback(
-      (option: Option, idx: number) => {
-        if (option.type === "separator") {
-          return <InputSelectSeparator key={`separator-${idx}`} />;
-        }
+  const selectedOption = React.useMemo(
+    () =>
+      localValue
+        ? (options.find(
+            (opt) => opt.type === "item" && opt.value === localValue
+          ) as Item | undefined)
+        : undefined,
+    [localValue, options]
+  );
 
+  const resolvedDisplayValue = displayValue
+    ? displayValue(selectedOption)
+    : undefined;
+
+  const renderOption = React.useCallback(
+    (option: Option, idx: number) => {
+      if (option.type === "separator") {
+        return <InputSelectSeparator key={`separator-${idx}`} />;
+      }
+
+      if (option.type === "heading") {
         return (
-          <InputSelectItem key={option.value} value={option.value}>
-            <Option option={option} optionsHaveIcon={optionsHaveIcon} />
-          </InputSelectItem>
+          <InputSelectHeading key={`heading-${option.label}`}>
+            {option.label}
+          </InputSelectHeading>
         );
-      },
-      [optionsHaveIcon]
-    );
-
-    const onValueChange = React.useCallback(
-      async (val: string) => {
-        setLocalValue(val);
-        onChange(val);
-      },
-      [onChange, setLocalValue]
-    );
-
-    const enablePointerEvents = React.useCallback(() => {
-      if (contentRef.current) {
-        contentRef.current.style.pointerEvents = "auto";
       }
-    }, []);
 
-    const disablePointerEvents = React.useCallback(() => {
-      if (contentRef.current) {
-        contentRef.current.style.pointerEvents = "none";
-      }
-    }, []);
-
-    React.useEffect(() => {
-      setLocalValue(value);
-    }, [value]);
-
-    if (isMobile) {
       return (
-        <MobileSelect
-          ref={ref}
-          {...props}
-          value={localValue}
-          onChange={onValueChange}
-          placeholder={placeholder}
-          optionsHaveIcon={optionsHaveIcon}
-        />
+        <InputSelectItem key={option.value} value={option.value}>
+          <Option option={option} optionsHaveIcon={optionsHaveIcon} />
+        </InputSelectItem>
       );
-    }
+    },
+    [optionsHaveIcon]
+  );
 
+  const onValueChange = React.useCallback(
+    async (val: string) => {
+      setLocalValue(val);
+      onChange(val);
+    },
+    [onChange, setLocalValue]
+  );
+
+  const enablePointerEvents = React.useCallback(() => {
+    if (contentRef.current) {
+      contentRef.current.style.pointerEvents = "auto";
+    }
+  }, []);
+
+  const disablePointerEvents = React.useCallback(() => {
+    if (contentRef.current) {
+      contentRef.current.style.pointerEvents = "none";
+    }
+  }, []);
+
+  React.useEffect(() => {
+    setLocalValue(value);
+  }, [value]);
+
+  if (isMobile) {
     return (
-      <Wrapper short={short}>
-        <Label text={label} hidden={hideLabel ?? false} help={help} />
-        <InputSelectRoot
-          open={open}
-          onOpenChange={setOpen}
-          value={localValue ?? undefined}
-          onValueChange={onValueChange}
-        >
-          <InputSelectTrigger
-            ref={ref}
-            placeholder={placeholder}
-            {...triggerProps}
-          />
-          <InputSelectContent
-            ref={contentRef}
-            aria-label={label}
-            onAnimationStart={disablePointerEvents}
-            onAnimationEnd={enablePointerEvents}
-          >
-            {options.map(renderOption)}
-          </InputSelectContent>
-        </InputSelectRoot>
-      </Wrapper>
+      <MobileSelect
+        ref={ref}
+        {...props}
+        value={localValue}
+        onChange={onValueChange}
+        placeholder={placeholder}
+        optionsHaveIcon={optionsHaveIcon}
+        resolvedDisplayValue={resolvedDisplayValue}
+      />
     );
   }
-);
-InputSelect.displayName = "InputSelect";
+
+  return (
+    <Wrapper short={short}>
+      <Label text={label} hidden={labelHidden ?? false} help={help} />
+      <InputSelectRoot
+        open={open}
+        onOpenChange={setOpen}
+        value={localValue ?? undefined}
+        onValueChange={onValueChange}
+      >
+        <InputSelectTrigger
+          ref={ref}
+          placeholder={placeholder}
+          displayValue={resolvedDisplayValue}
+          {...triggerProps}
+        />
+        <InputSelectContent
+          ref={contentRef}
+          aria-label={label}
+          onAnimationStart={disablePointerEvents}
+          onAnimationEnd={enablePointerEvents}
+          onCloseAutoFocus={onCloseAutoFocus}
+        >
+          {options.map(renderOption)}
+        </InputSelectContent>
+      </InputSelectRoot>
+    </Wrapper>
+  );
+}
 
 type MobileSelectProps = Props & {
   placeholder: string;
   optionsHaveIcon: boolean;
+  resolvedDisplayValue?: React.ReactNode;
 };
 
-const MobileSelect = React.forwardRef<HTMLButtonElement, MobileSelectProps>(
-  (props, ref) => {
-    const {
-      options,
-      value,
-      onChange,
-      label,
-      hideLabel,
-      disabled,
-      short,
-      placeholder,
-      optionsHaveIcon,
-      ...triggerProps
-    } = props;
+function MobileSelect(props: MobileSelectProps) {
+  const {
+    ref,
+    options,
+    value,
+    onChange,
+    label,
+    labelHidden,
+    disabled,
+    short,
+    placeholder,
+    optionsHaveIcon,
+    displayValue: _displayValue,
+    resolvedDisplayValue,
+    onCloseAutoFocus,
+    ...triggerProps
+  } = props;
 
-    const [open, setOpen] = React.useState(false);
-    const contentRef =
-      React.useRef<React.ElementRef<typeof DrawerContent>>(null);
+  const [open, setOpen] = React.useState(false);
+  const contentRef =
+    React.useRef<React.ComponentRef<typeof DrawerContent>>(null);
 
-    const selectedOption = React.useMemo(
-      () =>
-        value
-          ? options.find((opt) => opt.type === "item" && opt.value === value)
-          : undefined,
-      [value, options]
-    );
+  const selectedOption = React.useMemo(
+    () =>
+      value
+        ? options.find((opt) => opt.type === "item" && opt.value === value)
+        : undefined,
+    [value, options]
+  );
 
-    const handleSelect = React.useCallback(
-      async (val: string) => {
-        setOpen(false);
-        onChange(val);
-      },
-      [onChange]
-    );
+  const handleSelect = React.useCallback(
+    async (val: string) => {
+      setOpen(false);
+      onChange(val);
+    },
+    [onChange]
+  );
 
-    const renderOption = React.useCallback(
-      (option: Option, idx: number) => {
-        if (option.type === "separator") {
-          return <InputSelectSeparator key={`separator-${idx}`} />;
-        }
+  const renderOption = React.useCallback(
+    (option: Option, idx: number) => {
+      if (option.type === "separator") {
+        return <InputSelectSeparator key={`separator-${idx}`} />;
+      }
 
-        const isSelected = option === selectedOption;
-
+      if (option.type === "heading") {
         return (
-          <SelectItemWrapper
-            key={option.value}
-            onClick={() => handleSelect(option.value)}
-            data-state={isSelected ? "checked" : "unchecked"}
-          >
-            <Option option={option} optionsHaveIcon={optionsHaveIcon} />
-            {isSelected && <SelectItemIndicator />}
-          </SelectItemWrapper>
+          <InputSelectHeading key={`heading-${option.label}`}>
+            {option.label}
+          </InputSelectHeading>
         );
-      },
-      [handleSelect, selectedOption, optionsHaveIcon]
-    );
-
-    const enablePointerEvents = React.useCallback(() => {
-      if (contentRef.current) {
-        contentRef.current.style.pointerEvents = "auto";
       }
-    }, []);
 
-    const disablePointerEvents = React.useCallback(() => {
-      if (contentRef.current) {
-        contentRef.current.style.pointerEvents = "none";
-      }
-    }, []);
+      const isSelected = option === selectedOption;
 
-    return (
-      <Wrapper>
-        <Label text={label} hidden={hideLabel ?? false} />
-        <Drawer open={open} onOpenChange={setOpen}>
-          <DrawerTrigger asChild>
-            <SelectButton
-              ref={ref}
-              {...triggerProps}
-              neutral
-              disclosure
-              data-placeholder={selectedOption ? false : ""}
-            >
-              {selectedOption ? (
-                <Option
-                  option={selectedOption as Item}
-                  optionsHaveIcon={optionsHaveIcon}
-                />
-              ) : (
-                <>{placeholder}</>
-              )}
-            </SelectButton>
-          </DrawerTrigger>
-          <DrawerContent
-            ref={contentRef}
-            aria-label={label}
-            onAnimationStart={disablePointerEvents}
-            onAnimationEnd={enablePointerEvents}
+      return (
+        <SelectItemWrapper
+          key={option.value}
+          onClick={() => handleSelect(option.value)}
+          data-state={isSelected ? "checked" : "unchecked"}
+        >
+          <Option option={option} optionsHaveIcon={optionsHaveIcon} />
+          {isSelected && <SelectItemIndicator />}
+        </SelectItemWrapper>
+      );
+    },
+    [handleSelect, selectedOption, optionsHaveIcon]
+  );
+
+  const enablePointerEvents = React.useCallback(() => {
+    if (contentRef.current) {
+      contentRef.current.style.pointerEvents = "auto";
+    }
+  }, []);
+
+  const disablePointerEvents = React.useCallback(() => {
+    if (contentRef.current) {
+      contentRef.current.style.pointerEvents = "none";
+    }
+  }, []);
+
+  return (
+    <Wrapper>
+      <Label text={label} hidden={labelHidden ?? false} />
+      <Drawer open={open} onOpenChange={setOpen}>
+        <DrawerTrigger asChild>
+          <SelectButton
+            ref={ref}
+            {...triggerProps}
+            neutral
+            disclosure
+            data-placeholder={selectedOption ? false : ""}
           >
-            <DrawerTitle hidden={!label}>{label}</DrawerTitle>
-            <StyledScrollable hiddenScrollbars>
-              {options.map(renderOption)}
-            </StyledScrollable>
-          </DrawerContent>
-        </Drawer>
-      </Wrapper>
-    );
-  }
-);
+            {resolvedDisplayValue !== undefined ? (
+              resolvedDisplayValue
+            ) : selectedOption ? (
+              <Option
+                option={selectedOption as Item}
+                optionsHaveIcon={optionsHaveIcon}
+              />
+            ) : (
+              <>{placeholder}</>
+            )}
+          </SelectButton>
+        </DrawerTrigger>
+        <DrawerContent
+          ref={contentRef}
+          aria-label={label}
+          onAnimationStart={disablePointerEvents}
+          onAnimationEnd={enablePointerEvents}
+          onCloseAutoFocus={onCloseAutoFocus}
+        >
+          <DrawerTitle hidden={!label}>{label}</DrawerTitle>
+          <StyledScrollable hiddenScrollbars>
+            {options.map(renderOption)}
+          </StyledScrollable>
+        </DrawerContent>
+      </Drawer>
+    </Wrapper>
+  );
+}
 MobileSelect.displayName = "InputSelect";
 
 function Label({
@@ -365,8 +417,8 @@ const IconWrapper = styled.span`
   align-items: center;
   width: 24px;
   height: 24px;
-  margin-left: -4px;
-  margin-right: 4px;
+  margin-inline-start: -4px;
+  margin-inline-end: 4px;
   overflow: hidden;
   flex-shrink: 0;
 `;

@@ -1,9 +1,10 @@
-import type { StateBlock, StateInline } from "markdown-it";
 import type MarkdownIt from "markdown-it";
+import type StateBlock from "markdown-it/lib/rules_block/state_block.mjs";
+import type StateInline from "markdown-it/lib/rules_inline/state_inline.mjs";
 
 export const REGEX_INLINE_MATH_DOLLARS = /\$\$(.+)\$\$$/;
 
-export const REGEX_BLOCK_MATH_DOLLARS = /\$\$\$\s+$/;
+export const REGEX_BLOCK_MATH_DOLLARS = /^\$\$\$\s+$/;
 
 const inlineMathDelimiter = "$";
 const blockMathDelimiter = "$$";
@@ -60,8 +61,8 @@ function mathInline(state: StateInline, silent: boolean): boolean {
   // we have found an opening delimiter already
   const start = state.pos + inlineMathDelimiter.length;
   match = start;
-  while ((match = state.src.indexOf(inlineMathDelimiter, match)) !== 1) {
-    // found potential delimeter, look for escapes, pos will point to
+  while ((match = state.src.indexOf(inlineMathDelimiter, match)) !== -1) {
+    // found potential delimiter, look for escapes, pos will point to
     // first non escape when complete
     pos = match - 1;
     while (state.src[pos] === "\\") {
@@ -139,6 +140,15 @@ function mathDisplay(
   pos += blockMathDelimiter.length;
   firstLine = state.src.slice(pos, max);
 
+  // Text after the opening delimiter is only valid in the single line form.
+  const trimmedFirstLine = firstLine.trim();
+  if (
+    trimmedFirstLine &&
+    trimmedFirstLine.slice(-blockMathDelimiter.length) !== blockMathDelimiter
+  ) {
+    return false;
+  }
+
   if (silent) {
     return true;
   }
@@ -150,7 +160,7 @@ function mathDisplay(
     found = true;
   }
 
-  for (next = start; !found; ) {
+  for (next = start; !found;) {
     next++;
 
     if (next >= end) {
@@ -165,7 +175,10 @@ function mathDisplay(
       break;
     }
 
-    if (state.src.slice(pos, max).trim().slice(-3) === blockMathDelimiter) {
+    if (
+      state.src.slice(pos, max).trim().slice(-blockMathDelimiter.length) ===
+      blockMathDelimiter
+    ) {
       lastPos = state.src.slice(0, max).lastIndexOf(blockMathDelimiter);
       lastLine = state.src.slice(pos, lastPos);
       found = true;

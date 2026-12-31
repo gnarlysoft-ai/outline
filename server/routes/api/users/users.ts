@@ -1,7 +1,6 @@
-import Router from "koa-router";
+import Router from "@koa/router";
 import type { WhereOptions } from "sequelize";
 import { Op, Sequelize } from "sequelize";
-import type { UserPreferences } from "@shared/types";
 import { NotificationEventType, UserRole } from "@shared/types";
 import { UserRoleHelper } from "@shared/utils/UserRoleHelper";
 import { settingsPath } from "@shared/utils/routeHelpers";
@@ -11,21 +10,30 @@ import ConfirmUpdateEmail from "@server/emails/templates/ConfirmUpdateEmail";
 import ConfirmUserDeleteEmail from "@server/emails/templates/ConfirmUserDeleteEmail";
 import InviteEmail from "@server/emails/templates/InviteEmail";
 import env from "@server/env";
-import { ValidationError } from "@server/errors";
+import { AuthorizationError, ValidationError } from "@server/errors";
 import logger from "@server/logging/Logger";
 import auth from "@server/middlewares/authentication";
 import { rateLimiter } from "@server/middlewares/rateLimiter";
 import { transaction } from "@server/middlewares/transaction";
 import validate from "@server/middlewares/validate";
-import { User, Team } from "@server/models";
+import { Event, GroupUser, User, Team } from "@server/models";
+import {
+  buildWhere,
+  combineFilters,
+  hasFieldInFilter,
+  legacyUserParamsToFilter,
+} from "@server/models/helpers/Filters";
 import { UserFlag } from "@server/models/User";
 import { can, authorize } from "@server/policies";
+import SignoutAllUsersTask from "@server/queues/tasks/SignoutAllUsersTask";
 import { presentUser, presentPolicies } from "@server/presenters";
-import type { APIContext } from "@server/types";
+import type { Context } from "@server/types";
+import { AuthenticationType } from "@server/types";
 import { RateLimiterStrategy } from "@server/utils/RateLimiter";
 import { safeEqual } from "@server/utils/crypto";
+import { QueryHelper } from "@server/storage/QueryHelper";
 import { getDetailsForEmailUpdateToken } from "@server/utils/jwt";
-import pagination from "../middlewares/pagination";
+import pagination, { stableOrder } from "../middlewares/pagination";
 import * as T from "./schema";
 
 const router = new Router();
@@ -35,136 +43,97 @@ router.post(
   auth(),
   pagination(),
   validate(T.UsersListSchema),
-  async (ctx: APIContext<T.UsersListReq>) => {
-    const { sort, direction, query, role, filter, ids, emails } =
-      ctx.input.body;
+  async (ctx: Context<T.UsersListReq>) => {
+    const {
+      sort,
+      direction,
+      query,
+      role,
+      filter: statusFilter,
+      ids,
+      emails,
+      filters: rawFilters,
+    } = ctx.input.body;
 
-    const actor = ctx.state.auth.user;
-    let where: WhereOptions<User> = {
+    const actor = ctx.auth.user;
+    authorize(actor, "listUsers", actor.team);
+
+    const where: WhereOptions<User> & {
+      [Op.and]: WhereOptions<User>[];
+    } = {
       teamId: actor.teamId,
+      [Op.and]: [],
     };
 
-    // Filter out suspended users if we're not an admin
-    if (!actor.isAdmin) {
-      where = {
-        ...where,
-        suspendedAt: {
-          [Op.eq]: null,
-        },
-      };
-    }
-
-    switch (filter) {
-      case "invited": {
-        where = { ...where, lastActiveAt: null };
-        break;
-      }
-
-      case "viewers": {
-        where = { ...where, role: UserRole.Viewer };
-        break;
-      }
-
-      case "admins": {
-        where = { ...where, role: UserRole.Admin };
-        break;
-      }
-
-      case "members": {
-        where = { ...where, role: UserRole.Member };
-        break;
-      }
-
-      case "suspended": {
-        if (actor.isAdmin) {
-          where = {
-            ...where,
-            suspendedAt: {
-              [Op.ne]: null,
-            },
-          };
-        }
-        break;
-      }
-
-      case "active": {
-        where = {
-          ...where,
-          lastActiveAt: {
-            [Op.ne]: null,
-          },
-          suspendedAt: {
-            [Op.is]: null,
-          },
-        };
-        break;
-      }
-
-      case "all": {
-        break;
-      }
-
-      default: {
-        where = {
-          ...where,
-          suspendedAt: {
-            [Op.is]: null,
-          },
-        };
-        break;
-      }
-    }
-
-    if (role) {
-      where = {
-        ...where,
+    // The schema rejects callers that combine `filters` with the deprecated
+    // top-level params, so exactly one of these is set.
+    const filter =
+      combineFilters(rawFilters) ??
+      legacyUserParamsToFilter({
+        ids,
+        emails,
         role,
-      };
+        status: statusFilter,
+        isAdmin: actor.isAdmin,
+      });
+
+    // Suspended users are only ever visible to admins, and then only when the
+    // request targets a specific status or references suspendedAt itself.
+    const includeSuspended =
+      actor.isAdmin &&
+      (!!statusFilter ||
+        (filter !== undefined && hasFieldInFilter(filter, "suspendedAt")));
+    if (!includeSuspended) {
+      where[Op.and].push({ suspendedAt: { [Op.is]: null } });
+    }
+
+    // Filtering or sorting by email would reveal addresses the actor may not see.
+    const canReadEmails = can(actor, "readEmail", actor.team);
+    if (
+      !canReadEmails &&
+      (sort === "email" ||
+        (filter !== undefined && hasFieldInFilter(filter, "email")))
+    ) {
+      throw AuthorizationError();
+    }
+
+    if (filter) {
+      where[Op.and].push(buildWhere<User>(filter));
     }
 
     if (query) {
-      where = {
-        ...where,
-        [Op.and]: {
-          [Op.or]: [
-            Sequelize.literal(
-              `unaccent(LOWER(email)) like unaccent(LOWER(:query))`
-            ),
-            Sequelize.literal(
-              `unaccent(LOWER(name)) like unaccent(LOWER(:query))`
-            ),
-          ],
-        },
-      };
+      where[Op.and].push({
+        [Op.or]: [
+          ...(canReadEmails
+            ? [
+                Sequelize.literal(
+                  `unaccent(LOWER("user"."email")) like unaccent(LOWER(:query))`
+                ),
+              ]
+            : []),
+          Sequelize.literal(
+            `unaccent(LOWER("user"."name")) like unaccent(LOWER(:query))`
+          ),
+        ],
+      });
     }
 
-    if (ids) {
-      where = {
-        ...where,
-        id: ids,
-      };
-    }
-
-    if (emails) {
-      where = {
-        ...where,
-        email: emails,
-      };
-    }
-
-    const replacements = { query: `%${query}%` };
+    const replacements = { query: QueryHelper.likeContains(query ?? "") };
 
     const [users, total] = await Promise.all([
       User.findAll({
         where,
         replacements,
-        order: [[sort, direction]],
+        // Only admins can see who invited a user.
+        include: actor.isAdmin
+          ? [{ association: "invitedBy", required: false }]
+          : undefined,
+        order: stableOrder(sort, direction),
         offset: ctx.state.pagination.offset,
         limit: ctx.state.pagination.limit,
       }),
       User.count({
         where,
-        // @ts-expect-error Types are incorrect for count
         replacements,
       }),
     ]);
@@ -186,9 +155,9 @@ router.post(
   "users.info",
   auth(),
   validate(T.UsersInfoSchema),
-  async (ctx: APIContext<T.UsersInfoReq>) => {
+  async (ctx: Context<T.UsersInfoReq>) => {
     const { id } = ctx.input.body;
-    const actor = ctx.state.auth.user;
+    const actor = ctx.auth.user;
     const user = id ? await User.findByPk(id) : actor;
     authorize(actor, "read", user);
     const includeDetails = !!can(actor, "readDetails", user);
@@ -205,14 +174,14 @@ router.post(
 router.post(
   "users.updateEmail",
   rateLimiter(RateLimiterStrategy.TenPerHour),
-  auth(),
+  auth({ type: AuthenticationType.APP }),
   validate(T.UsersUpdateEmailSchema),
-  async (ctx: APIContext<T.UsersUpdateEmailReq>) => {
+  async (ctx: Context<T.UsersUpdateEmailReq>) => {
     if (!env.EMAIL_ENABLED) {
-      throw ValidationError("Email support is not setup for this instance");
+      throw ValidationError("Email support is not set up for this instance");
     }
 
-    const { user: actor } = ctx.state.auth;
+    const { user: actor } = ctx.auth;
     const { id } = ctx.input.body;
     const { team } = actor;
     const user = id ? await User.findByPk(id) : actor;
@@ -247,15 +216,15 @@ router.post(
 router.get(
   "users.updateEmail",
   rateLimiter(RateLimiterStrategy.TenPerHour),
-  auth(),
+  auth({ type: AuthenticationType.APP }),
   transaction(),
   validate(T.UsersUpdateEmailConfirmSchema),
-  async (ctx: APIContext<T.UsersUpdateEmailConfirmReq>) => {
+  async (ctx: Context<T.UsersUpdateEmailConfirmReq>) => {
     if (!env.EMAIL_ENABLED) {
-      throw ValidationError("Email support is not setup for this instance");
+      throw ValidationError("Email support is not set up for this instance");
     }
 
-    const { transaction } = ctx.state;
+    const { transaction } = ctx;
     const { code, follow } = ctx.input.query;
 
     // The link in the email does not include the follow query param, this
@@ -269,7 +238,7 @@ router.get(
     try {
       const res = await getDetailsForEmailUpdateToken(code as string, {
         transaction,
-        lock: transaction.LOCK.UPDATE,
+        lock: transaction.LOCK.NO_KEY_UPDATE,
       });
       user = res.user;
       email = res.email;
@@ -278,7 +247,7 @@ router.get(
       return;
     }
 
-    const { user: actor } = ctx.state.auth;
+    const { user: actor } = ctx.auth;
     authorize(actor, "update", user);
 
     // Check if email domain is allowed
@@ -302,8 +271,8 @@ router.post(
   auth(),
   validate(T.UsersUpdateSchema),
   transaction(),
-  async (ctx: APIContext<T.UsersUpdateReq>) => {
-    const { auth, transaction } = ctx.state;
+  async (ctx: Context<T.UsersUpdateReq>) => {
+    const { auth, transaction } = ctx;
     const actor = auth.user;
     const { id, name, avatarUrl, language, preferences, timezone } =
       ctx.input.body;
@@ -313,33 +282,29 @@ router.post(
       user = await User.findByPk(id, {
         rejectOnEmpty: true,
         transaction,
-        lock: transaction.LOCK.UPDATE,
+        lock: transaction.LOCK.NO_KEY_UPDATE,
       });
     }
     authorize(actor, "update", user);
     const includeDetails = !!can(actor, "readDetails", user);
 
-    if (name) {
-      user.name = name;
-    }
-    if (avatarUrl !== undefined) {
-      user.avatarUrl = avatarUrl;
+    user.fill({
+      name: name || undefined,
+      avatarUrl,
+      language: language || undefined,
+      timezone: timezone || undefined,
+    });
 
-      // Mark that the user has manually changed their avatar
-      // This prevents automatic syncing from identity providers
+    // Mark that the user has manually changed their avatar
+    // This prevents automatic syncing from identity providers
+    if (avatarUrl !== undefined) {
       user.setFlag(UserFlag.AvatarUpdated, avatarUrl ? true : false);
-    }
-    if (language) {
-      user.language = language;
     }
     if (preferences) {
       user.preferences = {
         ...user.preferences,
-        ...(preferences as UserPreferences),
+        ...preferences,
       };
-    }
-    if (timezone) {
-      user.timezone = timezone;
     }
 
     await user.saveWithCtx(ctx);
@@ -354,54 +319,6 @@ router.post(
 
 // Admin specific
 
-/**
- * Promote a user to an admin.
- *
- * @deprecated Use `users.update_role` instead.
- */
-router.post(
-  "users.promote",
-  auth({ role: UserRole.Admin }),
-  validate(T.UsersPromoteSchema),
-  transaction(),
-  (ctx: APIContext<T.UsersPromoteReq>) => {
-    const forward = ctx as unknown as APIContext<T.UsersChangeRoleReq>;
-    forward.input = {
-      ...ctx.input,
-      body: {
-        id: ctx.input.body.id,
-        role: UserRole.Admin,
-      },
-    };
-
-    return updateRole(forward);
-  }
-);
-
-/**
- * Demote a user to another role.
- *
- * @deprecated Use `users.update_role` instead.
- */
-router.post(
-  "users.demote",
-  auth({ role: UserRole.Admin }),
-  validate(T.UsersDemoteSchema),
-  transaction(),
-  (ctx: APIContext<T.UsersDemoteReq>) => {
-    const forward = ctx as unknown as APIContext<T.UsersChangeRoleReq>;
-    forward.input = {
-      ...ctx.input,
-      body: {
-        id: ctx.input.body.id,
-        role: ctx.input.body.to,
-      },
-    };
-
-    return updateRole(forward);
-  }
-);
-
 router.post(
   "users.update_role",
   auth({ role: UserRole.Admin }),
@@ -410,20 +327,22 @@ router.post(
   updateRole
 );
 
-async function updateRole(ctx: APIContext<T.UsersChangeRoleReq>) {
-  const { transaction } = ctx.state;
+async function updateRole(ctx: Context<T.UsersChangeRoleReq>) {
+  const { transaction } = ctx;
   const userId = ctx.input.body.id;
   const role = ctx.input.body.role;
-  const actor = ctx.state.auth.user;
+  const actor = ctx.auth.user;
 
   const user = await User.findByPk(userId, {
-    rejectOnEmpty: true,
     transaction,
-    lock: transaction.LOCK.UPDATE,
+    lock: transaction.LOCK.NO_KEY_UPDATE,
   });
-  await Team.findByPk(user.teamId, {
+  authorize(actor, "update", user);
+
+  const team = await Team.findByPk(user.teamId, {
     transaction,
-    lock: transaction.LOCK.UPDATE,
+    lock: transaction.LOCK.NO_KEY_UPDATE,
+    rejectOnEmpty: true,
   });
 
   let name;
@@ -443,8 +362,31 @@ async function updateRole(ctx: APIContext<T.UsersChangeRoleReq>) {
     name = "promote";
     authorize(actor, "promote", user);
   }
+  if (role === UserRole.Guest) {
+    authorize(actor, "addGuest", actor.team);
+
+    if (user.email && (await team.isTeamDomain(user.email, { transaction }))) {
+      throw ValidationError(
+        "Users with an email on a workspace domain cannot be added as guests"
+      );
+    }
+  }
 
   await user.updateWithCtx(ctx, { role }, { name });
+
+  // Guests cannot be members of groups, remove any existing memberships
+  if (role === UserRole.Guest) {
+    const groupUsers = await GroupUser.unscoped().findAll({
+      where: { userId: user.id },
+      transaction,
+      lock: transaction.LOCK.UPDATE,
+    });
+
+    for (const groupUser of groupUsers) {
+      await groupUser.destroyWithCtx(ctx, { name: "remove_user" });
+    }
+  }
+
   const includeDetails = !!can(actor, "readDetails", user);
 
   ctx.body = {
@@ -460,14 +402,14 @@ router.post(
   auth(),
   validate(T.UsersSuspendSchema),
   transaction(),
-  async (ctx: APIContext<T.UsersSuspendReq>) => {
-    const { transaction } = ctx.state;
+  async (ctx: Context<T.UsersSuspendReq>) => {
+    const { transaction } = ctx;
     const userId = ctx.input.body.id;
-    const actor = ctx.state.auth.user;
+    const actor = ctx.auth.user;
     const user = await User.findByPk(userId, {
       rejectOnEmpty: true,
       transaction,
-      lock: transaction.LOCK.UPDATE,
+      lock: transaction.LOCK.NO_KEY_UPDATE,
     });
     authorize(actor, "suspend", user);
 
@@ -497,14 +439,14 @@ router.post(
   auth(),
   validate(T.UsersActivateSchema),
   transaction(),
-  async (ctx: APIContext<T.UsersActivateReq>) => {
-    const { transaction } = ctx.state;
+  async (ctx: Context<T.UsersActivateReq>) => {
+    const { transaction } = ctx;
     const userId = ctx.input.body.id;
-    const actor = ctx.state.auth.user;
+    const actor = ctx.auth.user;
     const user = await User.findByPk(userId, {
       rejectOnEmpty: true,
       transaction,
-      lock: transaction.LOCK.UPDATE,
+      lock: transaction.LOCK.NO_KEY_UPDATE,
     });
     authorize(actor, "activate", user);
 
@@ -530,14 +472,65 @@ router.post(
 );
 
 router.post(
+  "users.signout",
+  auth(),
+  validate(T.UsersSignoutSchema),
+  transaction(),
+  async (ctx: Context<T.UsersSignoutReq>) => {
+    const { transaction } = ctx;
+    const actor = ctx.auth.user;
+    const user = await User.findByPk(ctx.input.body.id, {
+      rejectOnEmpty: true,
+      transaction,
+      lock: transaction.LOCK.NO_KEY_UPDATE,
+    });
+    authorize(actor, "signout", user);
+
+    await user.rotateJwtSecret({ transaction });
+    await Event.createFromContext(ctx, {
+      name: "users.signout",
+      userId: user.id,
+      data: {
+        name: user.name,
+        reason: "admin",
+      },
+    });
+
+    ctx.body = {
+      success: true,
+    };
+  }
+);
+
+router.post(
+  "users.signoutAll",
+  rateLimiter(RateLimiterStrategy.TenPerHour),
+  auth({ role: UserRole.Admin }),
+  async (ctx: Context) => {
+    const actor = ctx.auth.user;
+    authorize(actor, "update", actor.team);
+
+    await new SignoutAllUsersTask().schedule({
+      teamId: actor.teamId,
+      actorId: actor.id,
+      ip: ctx.request.ip,
+    });
+
+    ctx.body = {
+      success: true,
+    };
+  }
+);
+
+router.post(
   "users.invite",
   rateLimiter(RateLimiterStrategy.FiftyPerHour),
   auth(),
   validate(T.UsersInviteSchema),
   transaction(),
-  async (ctx: APIContext<T.UsersInviteReq>) => {
-    const { invites } = ctx.input.body;
-    const { user } = ctx.state.auth;
+  async (ctx: Context<T.UsersInviteReq>) => {
+    const { invites, suppressEmail } = ctx.input.body;
+    const { user } = ctx.auth;
 
     if (invites.length > UserValidation.maxInvitesPerRequest) {
       throw ValidationError(
@@ -546,14 +539,16 @@ router.post(
     }
     authorize(user, "inviteUser", user.team);
 
-    const response = await userInviter(ctx, { invites });
+    const response = await userInviter(ctx, { invites, suppressEmail });
 
     ctx.body = {
       data: {
         sent: response.sent,
         unsent: response.unsent,
-        users: response.users.map((user) =>
-          presentUser(user, { includeEmail: !!can(user, "readEmail", user) })
+        users: response.users.map((invitee) =>
+          presentUser(invitee, {
+            includeEmail: !!can(user, "readEmail", invitee),
+          })
         ),
       },
     };
@@ -565,13 +560,13 @@ router.post(
   auth(),
   validate(T.UsersResendInviteSchema),
   transaction(),
-  async (ctx: APIContext<T.UsersResendInviteReq>) => {
+  async (ctx: Context<T.UsersResendInviteReq>) => {
     const { id } = ctx.input.body;
-    const { auth, transaction } = ctx.state;
+    const { auth, transaction } = ctx;
     const actor = auth.user;
 
     const user = await User.findByPk(id, {
-      lock: transaction.LOCK.UPDATE,
+      lock: transaction.LOCK.NO_KEY_UPDATE,
       transaction,
     });
     authorize(actor, "resendInvite", user);
@@ -612,12 +607,12 @@ router.post(
   "users.requestDelete",
   rateLimiter(RateLimiterStrategy.FivePerHour),
   auth(),
-  async (ctx: APIContext) => {
+  async (ctx: Context) => {
     if (!env.EMAIL_ENABLED) {
-      throw ValidationError("Email support is not setup for this instance");
+      throw ValidationError("Email support is not set up for this instance");
     }
 
-    const { user } = ctx.state.auth;
+    const { user } = ctx.auth;
     authorize(user, "delete", user);
 
     await new ConfirmUserDeleteEmail({
@@ -640,17 +635,17 @@ router.post(
   auth(),
   validate(T.UsersDeleteSchema),
   transaction(),
-  async (ctx: APIContext<T.UsersDeleteSchemaReq>) => {
-    const { transaction } = ctx.state;
+  async (ctx: Context<T.UsersDeleteSchemaReq>) => {
+    const { transaction } = ctx;
     const { id, code } = ctx.input.body;
-    const actor = ctx.state.auth.user;
+    const actor = ctx.auth.user;
     let user: User;
 
     if (id) {
       user = await User.findByPk(id, {
         rejectOnEmpty: true,
         transaction,
-        lock: transaction.LOCK.UPDATE,
+        lock: transaction.LOCK.NO_KEY_UPDATE,
       });
     } else {
       user = actor;
@@ -680,9 +675,9 @@ router.post(
   auth(),
   validate(T.UsersNotificationsSubscribeSchema),
   transaction(),
-  async (ctx: APIContext<T.UsersNotificationsSubscribeReq>) => {
+  async (ctx: Context<T.UsersNotificationsSubscribeReq>) => {
     const { eventType } = ctx.input.body;
-    const { user } = ctx.state.auth;
+    const { user } = ctx.auth;
     const eventTypes = eventType
       ? [eventType]
       : Object.values(NotificationEventType);
@@ -704,9 +699,9 @@ router.post(
   auth(),
   validate(T.UsersNotificationsUnsubscribeSchema),
   transaction(),
-  async (ctx: APIContext<T.UsersNotificationsUnsubscribeReq>) => {
+  async (ctx: Context<T.UsersNotificationsUnsubscribeReq>) => {
     const { eventType } = ctx.input.body;
-    const { user } = ctx.state.auth;
+    const { user } = ctx.auth;
     const eventTypes = eventType
       ? [eventType]
       : Object.values(NotificationEventType);

@@ -1,4 +1,4 @@
-import isEmpty from "lodash/isEmpty";
+import { isEmpty } from "es-toolkit/compat";
 import { z } from "zod";
 import { SubscriptionType } from "@shared/types";
 import { ValidateDocumentId } from "@server/validation";
@@ -17,6 +17,9 @@ const SubscriptionBody = z
   })
   .refine((obj) => !(isEmpty(obj.collectionId) && isEmpty(obj.documentId)), {
     error: "one of collectionId or documentId is required",
+  })
+  .refine((obj) => !(!isEmpty(obj.collectionId) && !isEmpty(obj.documentId)), {
+    error: "only one of collectionId or documentId may be provided",
   });
 
 export const SubscriptionsListSchema = BaseSchema.extend({
@@ -46,12 +49,17 @@ export const SubscriptionsDeleteSchema = BaseSchema.extend({
 export type SubscriptionsDeleteReq = z.infer<typeof SubscriptionsDeleteSchema>;
 
 export const SubscriptionsDeleteTokenSchema = BaseSchema.extend({
-  query: z.object({
-    follow: z.string().prefault(""),
-    userId: z.uuid(),
-    documentId: z.uuid(),
-    token: z.string(),
-  }),
+  query: z
+    .object({
+      follow: z.string().prefault(""),
+      userId: z.uuid(),
+      documentId: z.uuid().optional(),
+      collectionId: z.uuid().optional(),
+      token: z.string(),
+    })
+    .refine((obj) => !!obj.documentId !== !!obj.collectionId, {
+      error: "exactly one of collectionId or documentId is required",
+    }),
 });
 
 export type SubscriptionsDeleteTokenReq = z.infer<

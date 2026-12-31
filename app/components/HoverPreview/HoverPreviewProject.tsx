@@ -1,7 +1,6 @@
 import * as React from "react";
 import { useTranslation } from "react-i18next";
 import styled from "styled-components";
-import { s } from "@shared/styles";
 import { Backticks } from "@shared/components/Backticks";
 import Squircle from "@shared/components/Squircle";
 import Editor from "~/components/Editor";
@@ -17,6 +16,9 @@ import {
   CardContent,
   Label,
   Description,
+  Divider,
+  MetadataRow,
+  MetadataLabel,
 } from "./Components";
 import { richExtensions } from "@shared/editor/nodes";
 
@@ -30,12 +32,21 @@ type Props = Pick<
   | "state"
   | "targetDate"
   | "description"
->;
+> & {
+  ref?: React.Ref<HTMLDivElement>;
+};
 
-const HoverPreviewProject = React.forwardRef(function HoverPreviewProject_(
-  { url, name, color, lead, labels, state, description, targetDate }: Props,
-  ref: React.Ref<HTMLDivElement>
-) {
+function HoverPreviewProject({
+  url,
+  name,
+  color,
+  lead,
+  labels,
+  state,
+  description,
+  targetDate,
+  ref,
+}: Props) {
   const { t } = useTranslation();
 
   return (
@@ -62,13 +73,7 @@ const HoverPreviewProject = React.forwardRef(function HoverPreviewProject_(
                   </React.Suspense>
                 </Description>
               )}
-              <Text
-                type="tertiary"
-                size="small"
-                style={{ textTransform: "capitalize" }}
-              >
-                {state.name}
-              </Text>
+              {state.name && <StateName>{state.name}</StateName>}
 
               {(lead || targetDate) && (
                 <>
@@ -116,33 +121,21 @@ const HoverPreviewProject = React.forwardRef(function HoverPreviewProject_(
       </Flex>
     </Preview>
   );
-});
+}
 
 const StyledSquircle = styled(Squircle)`
   flex-shrink: 0;
   margin-top: 4px;
 `;
 
-const Divider = styled.div`
-  height: 1px;
-  background: ${s("divider")};
-  margin: 4px 0;
-`;
-
-const MetadataRow = styled.div`
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 16px;
-  min-height: 28px;
-`;
-
-const MetadataLabel = styled(Text).attrs({
+const StateName = styled(Text).attrs({
+  as: "div",
   type: "tertiary",
   size: "small",
 })`
-  flex-shrink: 0;
-  min-width: 80px;
+  &::first-letter {
+    text-transform: uppercase;
+  }
 `;
 
 export default HoverPreviewProject;

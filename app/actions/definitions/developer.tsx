@@ -9,24 +9,25 @@ import {
   UserIcon,
 } from "outline-icons";
 import { toast } from "sonner";
-import { createAction, createActionWithChildren } from "~/actions";
+import {
+  createAction,
+  createActionWithChildren,
+  createInternalLinkAction,
+} from "~/actions";
 import { DeveloperSection } from "~/actions/sections";
 import env from "~/env";
 import { client } from "~/utils/ApiClient";
-import { Feature, FeatureFlags } from "~/utils/FeatureFlags";
 import Logger from "~/utils/Logger";
 import { deleteAllDatabases } from "~/utils/developer";
 import history from "~/utils/history";
 import { homePath, debugPath } from "~/utils/routeHelpers";
 
-export const goToDebug = createAction({
+export const goToDebug = createInternalLinkAction({
   name: "Go to debug screen",
   icon: <BeakerIcon />,
   section: DeveloperSection,
   visible: () => env.ENVIRONMENT === "development",
-  perform: () => {
-    history.push(debugPath());
-  },
+  to: debugPath(),
 });
 
 export const copyId = createActionWithChildren({
@@ -131,9 +132,10 @@ export const clearIndexedDB = createAction({
   icon: <TrashIcon />,
   keywords: "cache clear database",
   section: DeveloperSection,
-  perform: async ({ t }) => {
+  perform: async ({ t, stores }) => {
     history.push(homePath());
     await deleteAllDatabases();
+    stores.enablePersistence();
     toast.success(t("IndexedDB cache cleared"));
   },
 });
@@ -158,6 +160,18 @@ export const createTestUsers = createAction({
     const count = 10;
     await client.post("/developer.create_test_users", { count });
     toast.message(`${count} test users created`);
+  },
+});
+
+export const createTestNotifications = createAction({
+  name: "Create 10 notifications",
+  icon: <BeakerIcon />,
+  section: DeveloperSection,
+  visible: () => env.ENVIRONMENT === "development",
+  perform: async () => {
+    const count = 10;
+    await client.post("/developer.create_test_notifications", { count });
+    toast.message(`${count} test notifications created`);
   },
 });
 
@@ -201,30 +215,6 @@ export const toggleDebugSafeArea = createAction({
   },
 });
 
-export const toggleFeatureFlag = createActionWithChildren({
-  name: "Toggle feature flag",
-  icon: <BeakerIcon />,
-  section: DeveloperSection,
-  visible: () => env.ENVIRONMENT === "development",
-  children: Object.values(Feature).map((flag) =>
-    createAction({
-      id: `flag-${flag}`,
-      name: flag,
-      selected: () => FeatureFlags.isEnabled(flag),
-      section: DeveloperSection,
-      perform: () => {
-        if (FeatureFlags.isEnabled(flag)) {
-          FeatureFlags.disable(flag);
-          toast.success(`Disabled feature flag: ${flag}`);
-        } else {
-          FeatureFlags.enable(flag);
-          toast.success(`Enabled feature flag: ${flag}`);
-        }
-      },
-    })
-  ),
-});
-
 export const developer = createActionWithChildren({
   name: ({ t }) => t("Development"),
   keywords: "debug",
@@ -236,9 +226,9 @@ export const developer = createActionWithChildren({
     copyId,
     toggleDebugLogging,
     toggleDebugSafeArea,
-    toggleFeatureFlag,
     createToast,
     createTestUsers,
+    createTestNotifications,
     clearIndexedDB,
     clearStorage,
     startTyping,

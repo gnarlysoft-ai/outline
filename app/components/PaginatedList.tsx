@@ -1,13 +1,16 @@
-import isEqual from "lodash/isEqual";
+import { isEqual } from "es-toolkit/compat";
+import { observer } from "mobx-react";
 import * as React from "react";
 import { useTranslation } from "react-i18next";
-import { Waypoint } from "react-waypoint";
+import { toError } from "@shared/utils/error";
 import { Pagination } from "@shared/constants";
 import ArrowKeyNavigation from "~/components/ArrowKeyNavigation";
 import DelayedMount from "~/components/DelayedMount";
 import PlaceholderList from "~/components/List/Placeholder";
+import { Waypoint } from "~/components/Waypoint";
 import useCurrentUser from "~/hooks/useCurrentUser";
 import usePrevious from "~/hooks/usePrevious";
+import type { FetchPage, FetchPageParams } from "~/stores/base/Store";
 import { dateToHeading } from "~/utils/date";
 
 /**
@@ -34,24 +37,28 @@ interface Props<
    * Function to fetch paginated data. Should return a promise resolving to an array of items
    * @param options Pagination and other query options
    */
-  fetch?: (
-    options: Record<string, any> | undefined
-  ) => Promise<unknown[] | undefined> | undefined;
+  fetch?: {
+    (options: FetchPageParams): Promise<unknown[] | undefined> | undefined;
+    query?: FetchPage<T>["query"];
+  };
 
   /** Additional options to pass to the fetch function */
-  options?: Record<string, any>;
+  options?: FetchPageParams;
 
   /** Optional header content to display above the list */
   heading?: React.ReactNode;
 
   /** Content to display when the list is empty */
-  empty?: JSX.Element | null;
+  empty?: React.JSX.Element | null;
 
   /** Optional loading state content */
-  loading?: JSX.Element | null;
+  loading?: React.JSX.Element | null;
 
   /** Array of items to display in the list */
   items?: T[];
+
+  /** ID of an item that must be included in the rendered page. */
+  activeItemId?: string;
 
   /** CSS class name to apply to the list container */
   className?: string;
@@ -72,13 +79,13 @@ interface Props<
     error: Error;
     /** Function to retry the fetch operation */
     retry: () => void;
-  }) => JSX.Element;
+  }) => React.JSX.Element;
 
   /**
    * Function to render section headings (typically date-based)
    * @param name The heading text or element to render
    */
-  renderHeading?: (name: React.ReactElement<any> | string) => React.ReactNode;
+  renderHeading?: (name: React.ReactElement | string) => React.ReactNode;
 
   /**
    * Function to determine if an item is a duplicate of the previous item.
@@ -93,7 +100,7 @@ interface Props<
   onEscape?: (ev: React.KeyboardEvent<HTMLDivElement>) => void;
 
   /** Reference to the list container element */
-  listRef?: React.RefObject<HTMLDivElement>;
+  listRef?: React.RefObject<HTMLDivElement | null>;
 }
 
 /**
@@ -109,6 +116,7 @@ const PaginatedList = <T extends PaginatedItem>({
   empty = null,
   loading = null,
   items = [],
+  activeItemId,
   className,
   renderItem,
   renderError,
@@ -117,20 +125,34 @@ const PaginatedList = <T extends PaginatedItem>({
   onEscape,
   listRef,
   ...rest
-}: Props<T>): JSX.Element | null => {
+}: Props<T>): React.JSX.Element | null => {
   const user = useCurrentUser({ rejectOnEmpty: false });
   const { t } = useTranslation();
+  const query = fetch?.query?.(options);
 
   const [error, setError] = React.useState<Error | undefined>();
   const [isFetchingMore, setIsFetchingMore] = React.useState(false);
-  const [isFetching, setIsFetching] = React.useState(false);
+
+  // The mount effect starts the fetch, so start in the fetching state.
+  const [isFetching, setIsFetching] = React.useState(!!fetch);
   const [isFetchingInitial, setIsFetchingInitial] = React.useState(
-    !items?.length
+    () => !items.length
   );
   const [fetchCounter, setFetchCounter] = React.useState(0);
   const [renderCount, setRenderCount] = React.useState(Pagination.defaultLimit);
   const [offset, setOffset] = React.useState(0);
   const [allowLoadMore, setAllowLoadMore] = React.useState(true);
+
+  React.useEffect(() => {
+    if (!activeItemId) {
+      return;
+    }
+
+    const activeIndex = items.findIndex((item) => item.id === activeItemId);
+    if (activeIndex >= 0) {
+      setRenderCount((count) => Math.max(count, activeIndex + 1));
+    }
+  }, [items, activeItemId]);
 
   const reset = React.useCallback(() => {
     setOffset(0);
@@ -174,7 +196,7 @@ const PaginatedList = <T extends PaginatedItem>({
 
       setIsFetchingInitial(false);
     } catch (err) {
-      setError(err);
+      setError(toError(err));
     } finally {
       // only the most recent fetch should end the loading state
       if (counter >= fetchCounter) {
@@ -214,6 +236,9 @@ const PaginatedList = <T extends PaginatedItem>({
     if (fetch) {
       void fetchResults();
     }
+    // `fetchResults` changes identity as pagination advances, depending on it
+    // here would re-run the initial fetch for every page.
+    // oxlint-disable-next-line react-hooks/exhaustive-deps
   }, [fetch]);
 
   // Handle updates to fetch or options
@@ -243,10 +268,13 @@ const PaginatedList = <T extends PaginatedItem>({
     });
   }, [items, renderCount, isDuplicate]);
 
-  const showLoading =
-    isFetching &&
-    !isFetchingMore &&
-    (!items?.length || (fetchCounter <= 1 && isFetchingInitial));
+  // When the store tracks this query, wait until it has loaded once, so that
+  // items fetched by other requests are not shown as this list.
+  const showLoading = query
+    ? !query.isSettled && (isFetching || query.isFetching)
+    : isFetching &&
+      !isFetchingMore &&
+      (!items?.length || (fetchCounter <= 1 && isFetchingInitial));
 
   if (showLoading) {
     return (
@@ -336,4 +364,4 @@ const PaginatedList = <T extends PaginatedItem>({
   );
 };
 
-export default PaginatedList;
+export default observer(PaginatedList);

@@ -1,9 +1,18 @@
-import isEmpty from "lodash/isEmpty";
+import { isEmpty } from "es-toolkit/compat";
 import { z } from "zod";
 import { CommentStatusFilter } from "@shared/types";
+import { CommentValidation } from "@shared/validations";
 import { commentSchema } from "@server/editor";
 import { BaseSchema, ProsemirrorSchema } from "@server/routes/api/schema";
+import parseImages from "@server/utils/parseImages";
 import { zodEmojiType } from "@server/utils/zod";
+
+// Uses the same parser as the image download, so the request fails before it.
+const CommentTextSchema = z
+  .string()
+  .refine((text) => parseImages(text).length <= CommentValidation.maxImages, {
+    error: `Comment must not have more than ${CommentValidation.maxImages} images`,
+  });
 
 const BaseIdSchema = z.object({
   /** Comment Id */
@@ -40,10 +49,44 @@ export const CommentsCreateSchema = BaseSchema.extend({
       data: ProsemirrorSchema({ schema: commentSchema }).optional(),
 
       /** Create comment with this text */
-      text: z.string().optional(),
+      text: CommentTextSchema.optional(),
+
+      /**
+       * Plain text substring to anchor the comment to as an inline comment.
+       * The first occurrence in the document's plain text is used.
+       */
+      anchorText: z.string().optional(),
+
+      /**
+       * Plain text immediately preceding `anchorText` in the document, used
+       * to select a specific occurrence when `anchorText` is ambiguous.
+       */
+      anchorPrefix: z.string().optional(),
+
+      /**
+       * Plain text immediately following `anchorText` in the document, used
+       * to select a specific occurrence when `anchorText` is ambiguous.
+       */
+      anchorSuffix: z.string().optional(),
+
+      /**
+       * Hash identifying a node in the document to anchor the comment to,
+       * e.g. an image, as computed by `ProsemirrorHelper.getNodeHash`. The
+       * first matching node in document order is used.
+       */
+      anchorNodeId: z.string().optional(),
     })
     .refine((obj) => !(isEmpty(obj.data) && isEmpty(obj.text)), {
       error: "One of data or text is required",
+    })
+    .refine(
+      (obj) => !((obj.anchorPrefix || obj.anchorSuffix) && !obj.anchorText),
+      {
+        error: "anchorPrefix and anchorSuffix require anchorText",
+      }
+    )
+    .refine((obj) => !(obj.anchorText && obj.anchorNodeId), {
+      error: "anchorText and anchorNodeId are mutually exclusive",
     }),
 });
 
@@ -52,7 +95,12 @@ export type CommentsCreateReq = z.infer<typeof CommentsCreateSchema>;
 export const CommentsUpdateSchema = BaseSchema.extend({
   body: BaseIdSchema.extend({
     /** Update comment with this data */
-    data: ProsemirrorSchema({ schema: commentSchema }),
+    data: ProsemirrorSchema({ schema: commentSchema }).optional(),
+
+    /** Update comment with this text */
+    text: CommentTextSchema.optional(),
+  }).refine((obj) => !(isEmpty(obj.data) && isEmpty(obj.text)), {
+    error: "One of data or text is required",
   }),
 });
 

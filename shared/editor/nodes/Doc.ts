@@ -1,9 +1,16 @@
-import isNull from "lodash/isNull";
 import type { NodeSpec } from "prosemirror-model";
 import { PlaceholderPlugin } from "../plugins/PlaceholderPlugin";
 import Node from "./Node";
 
-export default class Doc extends Node {
+/**
+ * Options for the Doc node.
+ */
+type DocOptions = {
+  /** Placeholder text shown when the document is empty. */
+  placeholder: string;
+};
+
+export default class Doc extends Node<DocOptions> {
   get name() {
     return "doc";
   }
@@ -16,18 +23,15 @@ export default class Doc extends Node {
 
   get plugins() {
     return [
-      new PlaceholderPlugin([
-        {
-          condition: ({ $start, parent, node, state, textContent }) =>
-            textContent === "" &&
-            !isNull(parent) &&
-            parent.type === state.doc.type &&
-            parent.childCount === 1 &&
-            node.childCount === 0 &&
-            $start.index($start.depth - 1) === 0,
-          text: this.options.placeholder,
-        },
-      ]),
+      new PlaceholderPlugin({
+        scope: "document",
+        placeholders: [
+          {
+            condition: ({ node }) => node.childCount === 0,
+            text: this.options.placeholder,
+          },
+        ],
+      }),
     ];
   }
 }

@@ -1,15 +1,19 @@
-import Router from "koa-router";
-import compact from "lodash/compact";
-import isEmpty from "lodash/isEmpty";
+import Router from "@koa/router";
+import { compact, isEmpty } from "es-toolkit/compat";
+import { Op, Sequelize, type WhereOptions } from "sequelize";
+import AuthenticationHelper from "@shared/helpers/AuthenticationHelper";
 import { UserRole } from "@shared/types";
 import auth from "@server/middlewares/authentication";
 import { transaction } from "@server/middlewares/transaction";
 import validate from "@server/middlewares/validate";
 import { WebhookSubscription } from "@server/models";
 import { authorize } from "@server/policies";
-import pagination from "@server/routes/api/middlewares/pagination";
-import type { APIContext } from "@server/types";
+import pagination, {
+  paginateQuery,
+} from "@server/routes/api/middlewares/pagination";
+import type { Context } from "@server/types";
 import { AuthenticationType } from "@server/types";
+import { QueryHelper } from "@server/storage/QueryHelper";
 import presentWebhookSubscription from "../presenters/webhookSubscription";
 import * as T from "./schema";
 
@@ -19,23 +23,63 @@ router.post(
   "webhookSubscriptions.list",
   auth({ role: UserRole.Admin }),
   pagination(),
-  async (ctx: APIContext) => {
-    const { user } = ctx.state.auth;
+  validate(T.WebhookSubscriptionsListSchema),
+  async (ctx: Context<T.WebhookSubscriptionsListReq>) => {
+    const { sort, direction, query } = ctx.input.body;
+    const { user } = ctx.auth;
 
     authorize(user, "listWebhookSubscription", user.team);
 
-    const webhooks = await WebhookSubscription.findAll({
-      where: {
-        teamId: user.teamId,
-      },
-      order: [["createdAt", "DESC"]],
-      offset: ctx.state.pagination.offset,
-      limit: ctx.state.pagination.limit,
-    });
+    let where: WhereOptions<WebhookSubscription> = {
+      teamId: user.teamId,
+    };
+
+    if (query) {
+      where = {
+        ...where,
+        [Op.and]: [
+          Sequelize.literal(
+            `unaccent(LOWER("webhook_subscription"."name")) like unaccent(LOWER(:query))`
+          ),
+        ],
+      };
+    }
+
+    const replacements = { query: QueryHelper.likeContains(query ?? "") };
+
+    const { results, pagination } = await paginateQuery(
+      ctx,
+      (opts) =>
+        WebhookSubscription.findAll({
+          where,
+          replacements,
+          include: [
+            {
+              association: "createdBy",
+              required: false,
+            },
+          ],
+          order: [[sort, direction]],
+          offset: opts.offset,
+          limit: opts.limit,
+        }),
+      () =>
+        WebhookSubscription.count({
+          where,
+          replacements,
+        }) as unknown as Promise<number>
+    );
 
     ctx.body = {
-      pagination: ctx.state.pagination,
-      data: webhooks.map(presentWebhookSubscription),
+      pagination,
+      data: results.map((webhook) =>
+        presentWebhookSubscription(webhook, {
+          includeSecret: AuthenticationHelper.canAccess(
+            "/api/webhookSubscriptions.update",
+            ctx.auth.scope ?? ["*"]
+          ),
+        })
+      ),
     };
   }
 );
@@ -48,9 +92,9 @@ router.post(
   }),
   validate(T.WebhookSubscriptionsCreateSchema),
   transaction(),
-  async (ctx: APIContext<T.WebhookSubscriptionsCreateReq>) => {
+  async (ctx: Context<T.WebhookSubscriptionsCreateReq>) => {
     const { name, url, secret, events } = ctx.input.body;
-    const { user } = ctx.state.auth;
+    const { user } = ctx.auth;
 
     authorize(user, "createWebhookSubscription", user.team);
 
@@ -65,7 +109,9 @@ router.post(
     });
 
     ctx.body = {
-      data: presentWebhookSubscription(webhookSubscription),
+      data: presentWebhookSubscription(webhookSubscription, {
+        includeSecret: true,
+      }),
     };
   }
 );
@@ -78,20 +124,22 @@ router.post(
   }),
   validate(T.WebhookSubscriptionsDeleteSchema),
   transaction(),
-  async (ctx: APIContext<T.WebhookSubscriptionsDeleteReq>) => {
+  async (ctx: Context<T.WebhookSubscriptionsDeleteReq>) => {
     const { id } = ctx.input.body;
-    const { user } = ctx.state.auth;
-    const { transaction } = ctx.state;
+    const { user } = ctx.auth;
+    const { transaction } = ctx;
 
     const webhookSubscription = await WebhookSubscription.findByPk(id, {
       rejectOnEmpty: true,
-      lock: transaction.LOCK.UPDATE,
+      lock: { level: transaction.LOCK.NO_KEY_UPDATE, of: WebhookSubscription },
       transaction,
     });
 
     authorize(user, "delete", webhookSubscription);
 
-    await webhookSubscription.destroyWithCtx(ctx);
+    await webhookSubscription.destroyWithCtx(ctx, {
+      data: { name: webhookSubscription.name },
+    });
 
     ctx.body = {
       success: true,
@@ -107,29 +155,35 @@ router.post(
   }),
   validate(T.WebhookSubscriptionsUpdateSchema),
   transaction(),
-  async (ctx: APIContext<T.WebhookSubscriptionsUpdateReq>) => {
+  async (ctx: Context<T.WebhookSubscriptionsUpdateReq>) => {
     const { id, name, url, secret, events } = ctx.input.body;
-    const { user } = ctx.state.auth;
-    const { transaction } = ctx.state;
+    const { user } = ctx.auth;
+    const { transaction } = ctx;
 
     const webhookSubscription = await WebhookSubscription.findByPk(id, {
       rejectOnEmpty: true,
-      lock: transaction.LOCK.UPDATE,
+      lock: { level: transaction.LOCK.NO_KEY_UPDATE, of: WebhookSubscription },
       transaction,
     });
 
     authorize(user, "update", webhookSubscription);
 
-    await webhookSubscription.updateWithCtx(ctx, {
-      name,
-      url,
-      events: compact(events),
-      enabled: true,
-      secret: isEmpty(secret) ? undefined : secret,
-    });
+    await webhookSubscription.updateWithCtx(
+      ctx,
+      {
+        name,
+        url,
+        events: compact(events),
+        enabled: true,
+        secret: secret === "" ? null : secret,
+      },
+      { data: { name } }
+    );
 
     ctx.body = {
-      data: presentWebhookSubscription(webhookSubscription),
+      data: presentWebhookSubscription(webhookSubscription, {
+        includeSecret: true,
+      }),
     };
   }
 );

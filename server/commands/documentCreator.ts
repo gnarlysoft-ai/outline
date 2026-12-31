@@ -1,9 +1,16 @@
 import type { Optional } from "utility-types";
+import { PersonalCollectionId } from "@shared/constants";
 import { TextHelper } from "@shared/utils/TextHelper";
-import { Document, type Template } from "@server/models";
+import { DocumentValidation } from "@shared/validations";
+import { Collection, Document, type Template } from "@server/models";
 import { DocumentHelper } from "@server/models/helpers/DocumentHelper";
+import { validateOwnerIds } from "@server/models/helpers/owners";
 import { ProsemirrorHelper } from "@server/models/helpers/ProsemirrorHelper";
-import type { APIContext } from "@server/types";
+import { toHookContext } from "@server/context";
+import { authorize } from "@server/policies";
+import type { Context } from "@server/types";
+import { assertPresent } from "@server/validation";
+import personalCollectionLoader from "./personalCollectionLoader";
 
 type Props = Optional<
   Pick<
@@ -17,14 +24,17 @@ type Props = Optional<
     | "color"
     | "collectionId"
     | "parentDocumentId"
-    | "importId"
     | "apiImportId"
     | "fullWidth"
+    | "preferences"
     | "sourceMetadata"
     | "editorVersion"
     | "publishedAt"
     | "createdAt"
     | "updatedAt"
+    | "createdById"
+    | "lastModifiedById"
+    | "ownerIds"
   >
 > & {
   state?: Buffer;
@@ -33,8 +43,110 @@ type Props = Optional<
   index?: number;
 };
 
+type CreateLocation = {
+  /** The collection to place the document in, if any. */
+  collectionId?: string | null;
+  /** The parent document to nest the new document under, if any. */
+  parentDocumentId?: string | null;
+};
+
+/**
+ * Authorizes the creation of a document at the requested location and resolves
+ * the collection and parent document it will belong to. Shared by the
+ * documents.create API route and the MCP create_document tool so that both
+ * enforce identical permissions, including the team-level check that prevents
+ * viewers and guests from creating drafts with no collection. The collectionId
+ * "personal" refers to the personal collection of the user, which is created
+ * when it does not exist yet.
+ *
+ * @param ctx the context containing the acting user.
+ * @param location the requested collection and/or parent document.
+ * @returns the resolved collection and parent document, when applicable.
+ * @throws AuthorizationError when the user may not create the document.
+ */
+export async function authorizeDocumentCreate(
+  ctx: Context,
+  { collectionId, parentDocumentId }: CreateLocation
+): Promise<{
+  collection?: Collection | null;
+  parentDocument?: Document | null;
+}> {
+  const { user } = ctx.auth;
+
+  if (parentDocumentId) {
+    const parentDocument = await Document.findByPkWithCtx(
+      ctx,
+      parentDocumentId
+    );
+    const collection = parentDocument?.collectionId
+      ? await Collection.findByPkWithCtx(ctx, parentDocument.collectionId)
+      : undefined;
+    authorize(user, "createChildDocument", parentDocument, { collection });
+    return { collection, parentDocument };
+  }
+
+  if (collectionId) {
+    const collection =
+      collectionId === PersonalCollectionId
+        ? await personalCollectionLoader(ctx)
+        : await Collection.findByPkWithCtx(ctx, collectionId);
+    authorize(user, "createDocument", collection);
+    return { collection };
+  }
+
+  authorize(user, "createDocument", user.team);
+  return {};
+}
+
+/**
+ * Authorizes publishing a document into a collection and resolves the target
+ * collection. Shared by the documents.update API route and the MCP
+ * update_document tool. Publishing places a document into a collection, so it
+ * requires create permission on the destination — separate from the update
+ * permission that governs editing a draft's content.
+ *
+ * @param ctx the context containing the acting user.
+ * @param document the document being published.
+ * @param collectionId the destination collection, required when publishing a draft that has none.
+ * @returns the resolved destination collection.
+ * @throws AuthorizationError when the user may not publish into the collection.
+ */
+export async function authorizeDocumentPublish(
+  ctx: Context,
+  document: Document,
+  collectionId?: string | null
+): Promise<Collection | null | undefined> {
+  const { user } = ctx.auth;
+  let collection = document.collection;
+
+  if (document.isDraft) {
+    authorize(user, "publish", document);
+  }
+
+  if (!document.collectionId) {
+    assertPresent(
+      collectionId,
+      "collectionId is required to publish a draft without collection"
+    );
+    collection = await Collection.findByPkWithCtx(ctx, collectionId!);
+  }
+
+  const parentDocument = document.parentDocumentId
+    ? await Document.findByPkWithCtx(ctx, document.parentDocumentId)
+    : null;
+
+  // The parent only grants access when it is in the destination collection.
+  if (parentDocument && parentDocument.collectionId === collection?.id) {
+    authorize(user, "createChildDocument", parentDocument, { collection });
+  } else {
+    authorize(user, "createDocument", collection);
+  }
+
+  return collection;
+}
+
 export default async function documentCreator(
-  ctx: APIContext,
+  ctx: Context,
   {
     title,
     text,
@@ -50,7 +162,7 @@ export default async function documentCreator(
     content,
     template,
     fullWidth,
-    importId,
+    preferences,
     apiImportId,
     createdAt,
     // allows override for import
@@ -58,12 +170,15 @@ export default async function documentCreator(
     editorVersion,
     publishedAt,
     sourceMetadata,
+    createdById,
+    lastModifiedById,
+    ownerIds,
   }: Props
 ): Promise<Document> {
-  const { user } = ctx.state.auth;
-  const { transaction } = ctx.state;
+  const { user } = ctx.auth;
+  const { transaction } = ctx;
   const templateId = template ? template.id : undefined;
-  const eventData = importId || apiImportId ? { source: "import" } : undefined;
+  const eventData = apiImportId ? { source: "import" } : undefined;
 
   if (state && template) {
     throw new Error(
@@ -91,13 +206,22 @@ export default async function documentCreator(
   const contentWithReplacements = content
     ? content
     : text
-      ? ProsemirrorHelper.toProsemirror(text).toJSON()
+      ? ProsemirrorHelper.assignMissingIds(
+          ProsemirrorHelper.assignMentionActors(
+            ProsemirrorHelper.toProsemirror(text),
+            user.id
+          )
+        ).toJSON()
       : template
         ? ProsemirrorHelper.replaceTemplateVariables(
             await DocumentHelper.toJSON(template),
             user
           )
         : ProsemirrorHelper.toProsemirror("").toJSON();
+
+  const validatedOwnerIds = ownerIds
+    ? await validateOwnerIds(ctx, ownerIds, [], DocumentValidation.maxOwners)
+    : [];
 
   const document = Document.build({
     id,
@@ -108,14 +232,14 @@ export default async function documentCreator(
     teamId: user.teamId,
     createdAt,
     updatedAt: updatedAt ?? createdAt,
-    lastModifiedById: user.id,
-    createdById: user.id,
+    lastModifiedById: lastModifiedById ?? createdById ?? user.id,
+    createdById: createdById ?? user.id,
     templateId,
     publishedAt,
-    importId,
     apiImportId,
     sourceMetadata,
     fullWidth: fullWidth ?? template?.fullWidth,
+    preferences,
     icon: icon ?? template?.icon,
     color: color ?? template?.color,
     title: titleWithReplacements,
@@ -152,9 +276,18 @@ export default async function documentCreator(
   // reload to get all of the data needed to present (user, collection etc)
   // we need to specify publishedAt to bypass default scope that only returns
   // published documents
-  return Document.findByPk(document.id, {
-    userId: user.id,
+  const reloaded = await Document.findByPkWithCtx(ctx, document.id, {
     rejectOnEmpty: true,
-    transaction,
   });
+
+  // Owners are assigned after authorizing, as ownership grants permissions.
+  if (validatedOwnerIds.length > 0) {
+    authorize(user, "manageOwners", reloaded);
+    reloaded.ownerIds = validatedOwnerIds;
+    await reloaded.save({ ...toHookContext(ctx), silent: true });
+
+    await reloaded.grantOwnerAccess(ctx, validatedOwnerIds);
+  }
+
+  return reloaded;
 }

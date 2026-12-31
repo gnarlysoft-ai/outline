@@ -1,7 +1,7 @@
 import { format as formatDate } from "date-fns";
 import { useState, useRef, useEffect } from "react";
 import type { locales } from "@shared/utils/date";
-import { dateLocale, dateToRelative } from "@shared/utils/date";
+import { dateLocale, dateToRelative, parseISODate } from "@shared/utils/date";
 import useUserLocale from "~/hooks/useUserLocale";
 
 let callbacks: (() => void)[] = [];
@@ -47,7 +47,7 @@ export const useLocaleTime = ({
   // @ts-expect-error fallback to formatLocaleLong
   const formatLocale = format?.[userLocale] ?? formatLocaleLong;
   const [, setMinutesMounted] = useState(0);
-  const callback = useRef<() => void>();
+  const callback = useRef<(() => void) | undefined>(undefined);
 
   useEffect(() => {
     callback.current = eachMinute(() => {
@@ -60,7 +60,8 @@ export const useLocaleTime = ({
     };
   }, []);
 
-  const date = new Date(Date.parse(dateTime));
+  // Date-only values are local calendar dates, not UTC midnight.
+  const date = parseISODate(dateTime) ?? new Date(Date.parse(dateTime));
   const locale = dateLocale(userLocale);
   const relativeContent = dateToRelative(date, {
     addSuffix,

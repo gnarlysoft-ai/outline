@@ -1,14 +1,14 @@
-import uniqBy from "lodash/uniqBy";
-import partition from "lodash/partition";
+import { partition, uniqBy } from "es-toolkit/compat";
+import { Op, Sequelize } from "sequelize";
 import { UserRole } from "@shared/types";
 import InviteEmail from "@server/emails/templates/InviteEmail";
 import env from "@server/env";
 import Logger from "@server/logging/Logger";
 import { User, Team } from "@server/models";
 import { UserFlag } from "@server/models/User";
-import type { APIContext } from "@server/types";
-import { DomainNotAllowedError } from "@server/errors";
-import { can } from "@server/policies";
+import type { Context } from "@server/types";
+import { DomainNotAllowedError, ValidationError } from "@server/errors";
+import { authorize, can } from "@server/policies";
 
 export type Invite = {
   name: string;
@@ -18,18 +18,23 @@ export type Invite = {
 
 type Props = {
   invites: Invite[];
+  suppressEmail?: boolean;
 };
 
 export default async function userInviter(
-  ctx: APIContext,
-  { invites }: Props
+  ctx: Context,
+  { invites, suppressEmail }: Props
 ): Promise<{
   sent: Invite[];
   unsent: Invite[];
   users: User[];
 }> {
-  const { user } = ctx.state.auth;
+  const { user } = ctx.auth;
   const team = await Team.findByPk(user.teamId, { rejectOnEmpty: true });
+
+  if (invites.some((invite) => invite.role === UserRole.Guest)) {
+    authorize(user, "addGuest", team);
+  }
 
   // filter out empties and obvious non-emails
   const compactedInvites = invites.filter(
@@ -57,16 +62,32 @@ export default async function userInviter(
   const existingUsers = await User.findAll({
     where: {
       teamId: user.teamId,
-      email: emails,
+      [Op.and]: [
+        Sequelize.where(Sequelize.fn("lower", Sequelize.col("email")), {
+          [Op.in]: emails,
+        }),
+      ],
     },
   });
-  const existingEmails = existingUsers.map(
-    (existingUser) => existingUser.email
+  const existingEmails = existingUsers.map((existingUser) =>
+    existingUser.email?.toLowerCase()
   );
   const [existingInvites, filteredInvites] = partition(
     normalizedInvites,
     (invite) => existingEmails.includes(invite.email)
   );
+
+  for (const invite of filteredInvites) {
+    if (
+      invite.role === UserRole.Guest &&
+      (await team.isTeamDomain(invite.email))
+    ) {
+      throw ValidationError(
+        "Users with an email on a workspace domain cannot be added as guests"
+      );
+    }
+  }
+
   const users = [];
 
   // send and record remaining invites
@@ -78,15 +99,19 @@ export default async function userInviter(
         name: invite.name,
         email: invite.email,
         role:
-          user.isAdmin && invite.role === UserRole.Admin
-            ? UserRole.Admin
-            : user.isViewer || invite.role === UserRole.Viewer
-              ? UserRole.Viewer
-              : UserRole.Member,
+          invite.role === UserRole.Guest
+            ? UserRole.Guest
+            : user.isAdmin && invite.role === UserRole.Admin
+              ? UserRole.Admin
+              : user.isViewer || invite.role === UserRole.Viewer
+                ? UserRole.Viewer
+                : UserRole.Member,
         invitedById: user.id,
-        flags: {
-          [UserFlag.InviteSent]: 1,
-        },
+        flags: suppressEmail
+          ? undefined
+          : {
+              [UserFlag.InviteSent]: 1,
+            },
       },
       {
         name: "invite",
@@ -94,15 +119,17 @@ export default async function userInviter(
     );
     users.push(newUser);
 
-    await new InviteEmail({
-      to: invite.email,
-      language: newUser.language,
-      name: invite.name,
-      actorName: user.name,
-      actorEmail: user.email,
-      teamName: team.name,
-      teamUrl: team.url,
-    }).schedule();
+    if (!suppressEmail) {
+      await new InviteEmail({
+        to: invite.email,
+        language: newUser.language,
+        name: invite.name,
+        actorName: user.name,
+        actorEmail: user.email,
+        teamName: team.name,
+        teamUrl: team.url,
+      }).schedule();
+    }
 
     if (env.isDevelopment) {
       Logger.info(

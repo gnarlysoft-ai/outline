@@ -1,9 +1,10 @@
 import stream from "node:stream";
-import type { Context, Next } from "koa";
+import type { Next } from "koa";
 import { Readable } from "readable-stream";
+import type { AppContext } from "@server/types";
 
 export default function apiResponse() {
-  return async function apiResponseMiddleware(ctx: Context, next: Next) {
+  return async function apiResponseMiddleware(ctx: AppContext, next: Next) {
     await next();
     const ok = ctx.status < 400;
 
@@ -11,10 +12,7 @@ export default function apiResponse() {
       typeof ctx.body === "object" &&
       !(ctx.body instanceof Readable) &&
       !(ctx.body instanceof stream.Readable) &&
-      !(ctx.body instanceof Buffer) &&
-      // JSZip returns a wrapped stream instance that is not a true readable stream
-      // and not exported from the module either, so we must identify it like so.
-      !(ctx.body && "_readableState" in ctx.body)
+      !(ctx.body instanceof Buffer)
     ) {
       ctx.body = {
         ...ctx.body,

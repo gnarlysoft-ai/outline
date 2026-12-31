@@ -3,86 +3,69 @@ import { observer } from "mobx-react";
 import { keymap } from "prosemirror-keymap";
 import { MarkdownParser } from "prosemirror-markdown";
 import type { MarkSpec, NodeSpec, Schema } from "prosemirror-model";
+import type { Plugin } from "prosemirror-state";
 import type { EditorView } from "prosemirror-view";
-import type { Primitive } from "utility-types";
 import type { Editor } from "~/editor";
 import type Mark from "../marks/Mark";
 import type Node from "../nodes/Node";
-import type { CommandFactory } from "./Extension";
+import type { SelectionToolbarMenuDescriptor } from "../types";
+import type { CommandFactory, WidgetProps } from "./Extension";
 import type Extension from "./Extension";
+import type { AnyExtension, AnyExtensionClass } from "./types";
 import makeRules from "./markdown/rules";
 import { MarkdownSerializer } from "./markdown/serializer";
 
 export default class ExtensionManager {
-  extensions: (Node | Mark | Extension)[] = [];
+  extensions: AnyExtension[] = [];
   readOnly: boolean;
 
   constructor(
-    extensions: (
-      | Extension
-      | typeof Node
-      | typeof Mark
-      | typeof Extension
-    )[] = [],
+    extensions: (AnyExtensionClass | AnyExtension)[] = [],
     editor?: Editor
   ) {
     this.readOnly = editor?.props.readOnly ?? false;
+    this.extensions = this.createExtensions(extensions, editor);
+  }
 
-    extensions.forEach((ext) => {
-      let extension;
-
-      if (typeof ext === "function") {
-        // Check the prototype before instantiation to avoid constructor cost
-        // for extensions not needed in read-only mode.
-        if (
-          this.readOnly &&
-          ext.prototype.type === "extension" &&
-          !ext.prototype.allowInReadOnly
-        ) {
-          return;
-        }
-
-        // @ts-expect-error We won't instantiate an abstract class
-        extension = new ext(editor?.props);
-      } else {
-        // For already-instantiated extensions, check the instance.
-        if (this.readOnly && ext.type === "extension" && !ext.allowInReadOnly) {
-          return;
-        }
-
-        extension = ext;
-      }
-
-      if (editor) {
-        extension.bindEditor(editor);
-      }
-
-      this.extensions.push(extension);
-    });
+  /**
+   * Add plugins after a cached preview or when editing starts. Reuse existing
+   * extensions so the schema and node views stay the same.
+   *
+   * @param editor the editor with the updated extensions and read-only mode.
+   */
+  reconfigure(editor: Editor) {
+    this.readOnly = editor.props.readOnly ?? false;
+    this.extensions = this.createExtensions(
+      editor.props.extensions ?? [],
+      editor,
+      this.extensions
+    );
   }
 
   get widgets() {
-    return this.extensions
-      .filter((extension) => extension.widget({ rtl: false, readOnly: false }))
-      .reduce(
-        (memo, node: Node) => ({
-          ...memo,
-          [node.name]: observer(node.widget as any),
-        }),
-        {}
-      );
+    return Object.fromEntries(
+      this.extensions
+        .filter((extension) =>
+          extension.widget({
+            rtl: false,
+            readOnly: false,
+            isEditorFocused: false,
+          })
+        )
+        .map((node: Node) => [
+          node.name,
+          observer(((props: WidgetProps) =>
+            node.widget(props)) as React.FC<WidgetProps>),
+        ])
+    );
   }
 
   get nodes() {
-    const nodes: Record<string, NodeSpec> = this.extensions
-      .filter((extension) => extension.type === "node")
-      .reduce(
-        (memo, node: Node) => ({
-          ...memo,
-          [node.name]: node.schema,
-        }),
-        {}
-      );
+    const nodes: Record<string, NodeSpec> = Object.fromEntries(
+      this.extensions
+        .filter((extension) => extension.type === "node")
+        .map((node: Node) => [node.name, node.schema])
+    );
 
     for (const i in nodes) {
       const { marks } = nodes[i];
@@ -100,15 +83,11 @@ export default class ExtensionManager {
   }
 
   get marks() {
-    const marks: Record<string, MarkSpec> = this.extensions
-      .filter((extension) => extension.type === "mark")
-      .reduce(
-        (memo, mark: Mark) => ({
-          ...memo,
-          [mark.name]: mark.schema,
-        }),
-        {}
-      );
+    const marks: Record<string, MarkSpec> = Object.fromEntries(
+      this.extensions
+        .filter((extension) => extension.type === "mark")
+        .map((mark: Mark) => [mark.name, mark.schema])
+    );
 
     for (const i in marks) {
       const { excludes } = marks[i];
@@ -126,25 +105,23 @@ export default class ExtensionManager {
   }
 
   serializer() {
-    const nodes = this.extensions
-      .filter((extension) => extension.type === "node")
-      .reduce(
-        (memo, extension: Node) => ({
-          ...memo,
-          [extension.name]: extension.toMarkdown,
-        }),
-        {}
-      );
+    const nodes = Object.fromEntries(
+      this.extensions
+        .filter((extension) => extension.type === "node")
+        .map((extension: Node) => [
+          extension.name,
+          extension.toMarkdown.bind(extension),
+        ])
+    );
 
-    const marks = this.extensions
-      .filter((extension) => extension.type === "mark")
-      .reduce(
-        (memo, extension: Mark) => ({
-          ...memo,
-          [extension.name]: extension.toMarkdown,
-        }),
-        {}
-      );
+    const marks = Object.fromEntries(
+      this.extensions
+        .filter((extension) => extension.type === "mark")
+        .map((extension: Mark) => [
+          extension.name,
+          extension.toMarkdown.bind(extension),
+        ])
+    );
 
     return new MarkdownSerializer(nodes, marks);
   }
@@ -158,21 +135,19 @@ export default class ExtensionManager {
     rules?: Options;
     plugins?: PluginSimple[];
   }): MarkdownParser {
-    const tokens = this.extensions
-      .filter(
-        (extension) => extension.type === "mark" || extension.type === "node"
-      )
-      .reduce((nodes, extension: Node | Mark) => {
-        const parseSpec = extension.parseMarkdown();
-        if (!parseSpec) {
-          return nodes;
-        }
-
-        return {
-          ...nodes,
-          [extension.markdownToken || extension.name]: parseSpec,
-        };
-      }, {});
+    const tokens = Object.fromEntries(
+      this.extensions
+        .filter(
+          (extension) => extension.type === "mark" || extension.type === "node"
+        )
+        .flatMap((extension: Node | Mark) => {
+          const parseSpec = extension.parseMarkdown();
+          if (!parseSpec) {
+            return [];
+          }
+          return [[extension.markdownToken || extension.name, parseSpec]];
+        })
+    );
 
     return new MarkdownParser(
       schema,
@@ -184,7 +159,14 @@ export default class ExtensionManager {
   get plugins() {
     return this.extensions
       .filter((extension) => "plugins" in extension)
-      .reduce((allPlugins, { plugins }) => [...allPlugins, ...plugins], []);
+      .reduce((allPlugins, extension) => {
+        let plugins = this.pluginCache.get(extension);
+        if (!plugins) {
+          plugins = extension.plugins;
+          this.pluginCache.set(extension, plugins);
+        }
+        return [...allPlugins, ...plugins];
+      }, []);
   }
 
   get rulePlugins() {
@@ -202,35 +184,40 @@ export default class ExtensionManager {
   keymaps({ schema }: { schema: Schema }) {
     const keymaps = this.extensions
       .filter((extension) => extension.keys)
-      .map((extension) =>
-        ["node", "mark"].includes(extension.type)
-          ? extension.keys({
-              // @ts-expect-error TODO
-              type: schema[`${extension.type}s`][extension.name],
-              schema,
-            })
-          : (extension as Extension).keys({ schema })
-      );
+      .map((extension) => {
+        if (extension.type === "node") {
+          const node = extension as Node;
+          return node.keys({ type: schema.nodes[node.name], schema });
+        }
+        if (extension.type === "mark") {
+          const mark = extension as Mark;
+          return mark.keys({ type: schema.marks[mark.name], schema });
+        }
+        return (extension as Extension).keys({ schema });
+      });
 
     return keymaps.map(keymap);
   }
 
   inputRules({ schema }: { schema: Schema }) {
     const extensionInputRules = this.extensions
-      .filter((extension) => ["extension"].includes(extension.type))
+      .filter((extension) => extension.type === "extension")
       .filter((extension) => extension.inputRules)
       .map((extension: Extension) => extension.inputRules({ schema }));
 
     const nodeMarkInputRules = this.extensions
-      .filter((extension) => ["node", "mark"].includes(extension.type))
+      .filter(
+        (extension) => extension.type === "node" || extension.type === "mark"
+      )
       .filter((extension) => extension.inputRules)
-      .map((extension) =>
-        extension.inputRules({
-          // @ts-expect-error TODO
-          type: schema[`${extension.type}s`][extension.name],
-          schema,
-        })
-      );
+      .map((extension) => {
+        if (extension.type === "node") {
+          const node = extension as Node;
+          return node.inputRules({ type: schema.nodes[node.name], schema });
+        }
+        const mark = extension as Mark;
+        return mark.inputRules({ type: schema.marks[mark.name], schema });
+      });
 
     return [...extensionInputRules, ...nodeMarkInputRules].reduce(
       (allInputRules, inputRules) => [...allInputRules, ...inputRules],
@@ -238,33 +225,54 @@ export default class ExtensionManager {
     );
   }
 
+  /**
+   * Collects selection toolbar menu descriptors from all extensions and returns
+   * them sorted by priority (highest first). The toolbar evaluates these in
+   * order and displays the first match.
+   */
+  get selectionToolbarMenus(): SelectionToolbarMenuDescriptor[] {
+    return this.extensions
+      .flatMap((extension) => extension.selectionToolbarMenus())
+      .sort((a, b) => b.priority - a.priority);
+  }
+
   commands({ schema, view }: { schema: Schema; view: EditorView }) {
     return this.extensions
       .filter((extension) => extension.commands)
       .reduce((allCommands, extension) => {
-        const { name, type } = extension;
-        const commands: Record<string, CommandFactory> = {};
+        const { name } = extension;
+        const commands: Record<string, (attrs?: unknown) => void> = {};
 
-        // @ts-expect-error FIXME
-        const value = extension.commands({
-          schema,
-          ...(["node", "mark"].includes(type)
-            ? {
-                // @ts-expect-error TODO
-                type: schema[`${type}s`][name],
-              }
-            : {}),
-        });
+        let value: ReturnType<Extension["commands"]>;
+        if (extension.type === "node") {
+          const node = extension as Node;
+          value = node.commands({ schema, type: schema.nodes[node.name] });
+        } else if (extension.type === "mark") {
+          const mark = extension as Mark;
+          value = mark.commands({ schema, type: schema.marks[mark.name] });
+        } else {
+          value = (extension as Extension).commands({ schema });
+        }
 
-        const apply = (
-          callback: CommandFactory,
-          attrs: Record<string, Primitive>
-        ) => {
+        const apply = (callback: CommandFactory, attrs: unknown) => {
           if (!view.editable && !extension.allowInReadOnly) {
             return;
           }
           if (extension.focusAfterExecution) {
+            // Focusing a blurred editor (e.g. when the command is run from a
+            // menu that holds focus) can collapse a non-text selection such as
+            // a table cell selection. Restore it so selection-based commands
+            // operate on the intended selection, unless focus also flushed
+            // document changes that make the previous selection invalid.
+            const { doc, selection } = view.state;
             view.focus();
+            if (view.state.doc === doc && !view.state.selection.eq(selection)) {
+              view.dispatch(
+                view.state.tr
+                  .setSelection(selection)
+                  .setMeta("addToHistory", false)
+              );
+            }
           }
           return callback(attrs)?.(view.state, view.dispatch, view);
         };
@@ -274,8 +282,7 @@ export default class ExtensionManager {
             ? _value
             : [_value];
 
-          // @ts-expect-error FIXME
-          commands[_name] = (attrs: Record<string, Primitive>) =>
+          commands[_name] = (attrs?: unknown) =>
             values.forEach((callback) => apply(callback, attrs));
         };
 
@@ -292,5 +299,61 @@ export default class ExtensionManager {
           ...commands,
         };
       }, {});
+  }
+
+  private pluginCache = new WeakMap<AnyExtension, Plugin[]>();
+
+  private createExtensions(
+    extensions: (AnyExtensionClass | AnyExtension)[],
+    editor?: Editor,
+    existing: AnyExtension[] = []
+  ) {
+    const result: AnyExtension[] = [];
+
+    extensions.forEach((ext) => {
+      const current = existing.find(
+        (extension) => extension === ext || extension.constructor === ext
+      );
+      if (current) {
+        result.push(current);
+        return;
+      }
+
+      let extension: AnyExtension;
+
+      if (typeof ext === "function") {
+        // Check the prototype before instantiation to avoid constructor cost
+        // for extensions not needed in read-only mode.
+        if (
+          this.readOnly &&
+          ext.prototype.type === "extension" &&
+          !ext.prototype.allowInReadOnly
+        ) {
+          return;
+        }
+
+        // Cast away abstract: registration treats all classes uniformly and
+        // concrete subclasses are required at the public boundary.
+        const Ctor = ext as new (
+          options?: Record<string, unknown>
+        ) => AnyExtension;
+        extension = new Ctor(editor?.props);
+      } else {
+        // For already-instantiated extensions, check the instance.
+        if (this.readOnly && ext.type === "extension" && !ext.allowInReadOnly) {
+          return;
+        }
+
+        extension = ext;
+      }
+
+      if (editor) {
+        extension.bindEditor(editor);
+      }
+
+      result.push(extension);
+    });
+
+    return result;
   }
 }

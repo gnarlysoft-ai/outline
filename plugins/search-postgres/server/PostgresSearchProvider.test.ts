@@ -1,9 +1,4 @@
-import {
-  DirectionFilter,
-  DocumentPermission,
-  SortFilter,
-  StatusFilter,
-} from "@shared/types";
+import { DirectionFilter, DocumentPermission, SortFilter } from "@shared/types";
 import {
   buildDocument,
   buildDraftDocument,
@@ -21,12 +16,24 @@ import PostgresSearchProvider from "./PostgresSearchProvider";
 const provider = SearchProviderManager.getProvider();
 
 beforeEach(async () => {
-  jest.resetAllMocks();
+  vi.resetAllMocks();
   await buildDocument();
 });
 
 describe("PostgresSearchProvider", () => {
   describe("#searchForTeam", () => {
+    it("should limit a long query before processing it", async () => {
+      const team = await buildTeam();
+      const spy = vi.spyOn(PostgresSearchProvider, "webSearchQuery");
+      await provider.searchForTeam(team, {
+        query: "http://a ".repeat(100_000),
+      });
+      expect(spy.mock.calls[0][0]).toHaveLength(
+        PostgresSearchProvider.maxQueryLength
+      );
+      spy.mockRestore();
+    });
+
     it("should return search results from public collections", async () => {
       const team = await buildTeam();
       const collection = await buildCollection({
@@ -98,7 +105,7 @@ describe("PostgresSearchProvider", () => {
       });
       const { results } = await provider.searchForTeam(team, {
         query: "test",
-        collectionId: collection.id,
+        filter: { field: "collectionId", operator: "eq", value: collection.id },
       });
       expect(results.length).toBe(1);
     });
@@ -127,7 +134,7 @@ describe("PostgresSearchProvider", () => {
 
       const { results } = await provider.searchForTeam(team, {
         query: "test",
-        collectionId: collection.id,
+        filter: { field: "collectionId", operator: "eq", value: collection.id },
         share,
       });
       expect(results.length).toBe(1);
@@ -214,6 +221,25 @@ describe("PostgresSearchProvider", () => {
       });
       expect(total).toBe(0);
     });
+
+    it("should retry as a quoted query when there are no results", async () => {
+      const team = await buildTeam();
+      const collection = await buildCollection({
+        teamId: team.id,
+      });
+      const document = await buildDocument({
+        teamId: team.id,
+        collectionId: collection.id,
+        title: "Platform",
+        text: "Container orchestration at scale",
+      });
+      const { results } = await provider.searchForTeam(team, {
+        query: "chestration",
+      });
+      expect(results.map((result) => result.document.id)).toEqual([
+        document.id,
+      ]);
+    });
   });
 
   describe("#searchForUser", () => {
@@ -295,7 +321,7 @@ describe("PostgresSearchProvider", () => {
         }),
       ]);
       const { results } = await provider.searchForUser(user, {
-        collectionId: collection.id,
+        filter: { field: "collectionId", operator: "eq", value: collection.id },
       });
       expect(results.length).toBe(2);
       expect(results.map((r) => r.document.id).sort()).toEqual(
@@ -343,7 +369,11 @@ describe("PostgresSearchProvider", () => {
         }),
       ]);
       const { results } = await provider.searchForUser(user, {
-        collectionId: collection1.id,
+        filter: {
+          field: "collectionId",
+          operator: "eq",
+          value: collection1.id,
+        },
       });
       expect(results.length).toBe(2);
       expect(results.map((r) => r.document.id).sort()).toEqual(
@@ -386,9 +416,67 @@ describe("PostgresSearchProvider", () => {
       });
       const { results } = await provider.searchForUser(user, {
         query: "test",
-        statusFilter: [StatusFilter.Draft],
+        filter: {
+          operator: "AND",
+          filters: [
+            { field: "archivedAt", operator: "isNull" },
+            { field: "publishedAt", operator: "isNull" },
+          ],
+        },
       });
       expect(results.length).toBe(1);
+    });
+
+    it("should include drafts with no collection created by user", async () => {
+      const user = await buildUser();
+      const draft = await buildDraftDocument({
+        teamId: user.teamId,
+        userId: user.id,
+        createdById: user.id,
+        collectionId: null,
+        title: "test",
+      });
+      const { results } = await provider.searchForUser(user, {
+        query: "test",
+        filter: {
+          operator: "AND",
+          filters: [
+            { field: "archivedAt", operator: "isNull" },
+            { field: "publishedAt", operator: "isNull" },
+          ],
+        },
+      });
+      expect(results.length).toBe(1);
+      expect(results[0].document?.id).toBe(draft.id);
+    });
+
+    it("should not include drafts created by user in inaccessible collections", async () => {
+      const team = await buildTeam();
+      const user = await buildUser({ teamId: team.id });
+      const otherUser = await buildUser({ teamId: team.id });
+      const privateCollection = await buildCollection({
+        teamId: team.id,
+        userId: otherUser.id,
+        permission: null,
+      });
+      await buildDraftDocument({
+        teamId: team.id,
+        userId: user.id,
+        createdById: user.id,
+        collectionId: privateCollection.id,
+        title: "test",
+      });
+      const { results } = await provider.searchForUser(user, {
+        query: "test",
+        filter: {
+          operator: "AND",
+          filters: [
+            { field: "archivedAt", operator: "isNull" },
+            { field: "publishedAt", operator: "isNull" },
+          ],
+        },
+      });
+      expect(results.length).toBe(0);
     });
 
     it("should not include drafts with user read permission", async () => {
@@ -411,7 +499,19 @@ describe("PostgresSearchProvider", () => {
 
       const { results } = await provider.searchForUser(user, {
         query: "test",
-        statusFilter: [StatusFilter.Published, StatusFilter.Archived],
+        filter: {
+          operator: "OR",
+          filters: [
+            {
+              operator: "AND",
+              filters: [
+                { field: "archivedAt", operator: "isNull" },
+                { field: "publishedAt", operator: "isNotNull" },
+              ],
+            },
+            { field: "archivedAt", operator: "isNotNull" },
+          ],
+        },
       });
       expect(results.length).toBe(0);
     });
@@ -442,7 +542,13 @@ describe("PostgresSearchProvider", () => {
       });
       const { results } = await provider.searchForUser(user, {
         query: "test",
-        statusFilter: [StatusFilter.Published],
+        filter: {
+          operator: "AND",
+          filters: [
+            { field: "archivedAt", operator: "isNull" },
+            { field: "publishedAt", operator: "isNotNull" },
+          ],
+        },
       });
       expect(results.length).toBe(1);
     });
@@ -479,7 +585,7 @@ describe("PostgresSearchProvider", () => {
       });
       const { results } = await provider.searchForUser(user, {
         query: "test",
-        statusFilter: [StatusFilter.Archived],
+        filter: { field: "archivedAt", operator: "isNotNull" },
       });
       expect(results.length).toBe(1);
     });
@@ -507,7 +613,19 @@ describe("PostgresSearchProvider", () => {
       });
       const { results } = await provider.searchForUser(user, {
         query: "test",
-        statusFilter: [StatusFilter.Archived, StatusFilter.Published],
+        filter: {
+          operator: "OR",
+          filters: [
+            { field: "archivedAt", operator: "isNotNull" },
+            {
+              operator: "AND",
+              filters: [
+                { field: "archivedAt", operator: "isNull" },
+                { field: "publishedAt", operator: "isNotNull" },
+              ],
+            },
+          ],
+        },
       });
       expect(results.length).toBe(2);
     });
@@ -535,7 +653,25 @@ describe("PostgresSearchProvider", () => {
       });
       const { results } = await provider.searchForUser(user, {
         query: "draft",
-        statusFilter: [StatusFilter.Published, StatusFilter.Draft],
+        filter: {
+          operator: "OR",
+          filters: [
+            {
+              operator: "AND",
+              filters: [
+                { field: "archivedAt", operator: "isNull" },
+                { field: "publishedAt", operator: "isNotNull" },
+              ],
+            },
+            {
+              operator: "AND",
+              filters: [
+                { field: "archivedAt", operator: "isNull" },
+                { field: "publishedAt", operator: "isNull" },
+              ],
+            },
+          ],
+        },
       });
       expect(results.length).toBe(2);
     });
@@ -563,7 +699,19 @@ describe("PostgresSearchProvider", () => {
       });
       const { results } = await provider.searchForUser(user, {
         query: "draft",
-        statusFilter: [StatusFilter.Draft, StatusFilter.Archived],
+        filter: {
+          operator: "OR",
+          filters: [
+            {
+              operator: "AND",
+              filters: [
+                { field: "archivedAt", operator: "isNull" },
+                { field: "publishedAt", operator: "isNull" },
+              ],
+            },
+            { field: "archivedAt", operator: "isNotNull" },
+          ],
+        },
       });
       expect(results.length).toBe(2);
     });
@@ -656,6 +804,125 @@ describe("PostgresSearchProvider", () => {
       expect(total).toBe(1);
     });
 
+    it("should find identifiers inside dot separated identifiers", async () => {
+      const team = await buildTeam();
+      const user = await buildUser({ teamId: team.id });
+      const collection = await buildCollection({
+        teamId: team.id,
+        userId: user.id,
+      });
+      const document = await buildDocument({
+        teamId: team.id,
+        userId: user.id,
+        collectionId: collection.id,
+        title: "Registers",
+        text: "When dsws_config.2.ws_fp4tofp8_cvt == 1",
+      });
+
+      for (const query of [
+        "ws_fp4tofp8_cvt",
+        "WS_FP4TOFP8_CVT",
+        "config.2.ws_fp4tofp8_cvt",
+        "registers ws_fp4tofp8_cvt",
+        "the ws_fp4tofp8_cvt",
+      ]) {
+        const { results } = await provider.searchForUser(user, { query });
+        expect(results.map((result) => result.document?.id)).toEqual([
+          document.id,
+        ]);
+      }
+
+      for (const query of ["missing ws_fp4tofp8_cvt", "ws_fp4tofp8_cvt_x"]) {
+        const { total } = await provider.searchForUser(user, { query });
+        expect(total).toBe(0);
+      }
+    });
+
+    it("should match underscores in identifiers literally", async () => {
+      const team = await buildTeam();
+      const user = await buildUser({ teamId: team.id });
+      const collection = await buildCollection({
+        teamId: team.id,
+        userId: user.id,
+      });
+      await buildDocument({
+        teamId: team.id,
+        userId: user.id,
+        collectionId: collection.id,
+        text: "When dsws_config.2.wsXcvt == 1",
+      });
+      const { total } = await provider.searchForUser(user, {
+        query: "ws_cvt",
+      });
+      expect(total).toBe(0);
+    });
+
+    it("should handle a query that starts with a quote after an identifier", async () => {
+      const team = await buildTeam();
+      const user = await buildUser({ teamId: team.id });
+      const collection = await buildCollection({
+        teamId: team.id,
+        userId: user.id,
+      });
+      await buildDocument({
+        teamId: team.id,
+        userId: user.id,
+        collectionId: collection.id,
+        text: "When dsws_config.2.ws_fp4tofp8_cvt == 1",
+      });
+      const { total } = await provider.searchForUser(user, {
+        query: "ws_fp4tofp8_cvt ' foo",
+      });
+      expect(total).toBe(0);
+    });
+
+    it("should return context that is not shifted by earlier highlights", async () => {
+      const team = await buildTeam();
+      const user = await buildUser({ teamId: team.id });
+      const collection = await buildCollection({
+        teamId: team.id,
+        userId: user.id,
+      });
+      await buildDocument({
+        teamId: team.id,
+        userId: user.id,
+        collectionId: collection.id,
+        title: "change",
+        text: "world war two was a very large conflict that involved many nations over six years. Later on, hello world became the canonical first program.",
+      });
+      const { results } = await provider.searchForUser(user, {
+        query: "hello world",
+      });
+      expect(results.length).toBe(1);
+      // The earlier "world" is highlighted too, which must not move the start
+      // of the slice into the middle of a word.
+      expect(results[0].context).toBe(
+        " conflict that involved many nations over six years. Later on, <b>hello world</b> became the canonical first program"
+      );
+    });
+
+    it("should return context for text with no word boundaries", async () => {
+      const team = await buildTeam();
+      const user = await buildUser({ teamId: team.id });
+      const collection = await buildCollection({
+        teamId: team.id,
+        userId: user.id,
+      });
+      const text = "abcdefghij".repeat(40);
+      await buildDocument({
+        teamId: team.id,
+        userId: user.id,
+        collectionId: collection.id,
+        title: "hello world",
+        text,
+      });
+      const { results } = await provider.searchForUser(user, {
+        query: "hello world",
+      });
+      expect(results.length).toBe(1);
+      expect(results[0].context).toBe(text.slice(0, 250));
+    });
+
     it("should correctly handle removal of trailing spaces", async () => {
       const team = await buildTeam();
       const user = await buildUser({ teamId: team.id });
@@ -674,6 +941,121 @@ describe("PostgresSearchProvider", () => {
       const { total } = await provider.searchForUser(user, {
         query: "env: ",
       });
+      expect(total).toBe(1);
+    });
+
+    it("should retry as a quoted query when there are no results", async () => {
+      const team = await buildTeam();
+      const user = await buildUser({ teamId: team.id });
+      const collection = await buildCollection({
+        teamId: team.id,
+        userId: user.id,
+      });
+      const document = await buildDocument({
+        teamId: team.id,
+        userId: user.id,
+        collectionId: collection.id,
+        title: "Platform",
+        text: "Container orchestration at scale",
+      });
+      const { results, total } = await provider.searchForUser(user, {
+        query: "chestration",
+      });
+      expect(total).toBe(1);
+      expect(results[0].document.id).toBe(document.id);
+      expect(results[0].context).toContain("or<b>chestration</b>");
+    });
+
+    it("should keep urls separate when retrying as a quoted query", async () => {
+      const team = await buildTeam();
+      const user = await buildUser({ teamId: team.id });
+      const collection = await buildCollection({
+        teamId: team.id,
+        userId: user.id,
+      });
+      const document = await buildDocument({
+        teamId: team.id,
+        userId: user.id,
+        collectionId: collection.id,
+        title: "Platform",
+        text: "Container orchestration, see https://example.com for more",
+      });
+      const { results } = await provider.searchForUser(user, {
+        query: "https://example.com chestration",
+      });
+      expect(results.map((result) => result.document.id)).toEqual([
+        document.id,
+      ]);
+    });
+
+    it("should retry as a quoted query at the maximum query length", async () => {
+      const team = await buildTeam();
+      const user = await buildUser({ teamId: team.id });
+      const collection = await buildCollection({
+        teamId: team.id,
+        userId: user.id,
+      });
+      const query = "bc".repeat(PostgresSearchProvider.maxQueryLength / 2);
+      const document = await buildDocument({
+        teamId: team.id,
+        userId: user.id,
+        collectionId: collection.id,
+        title: "Platform",
+        text: `a${query}`,
+      });
+      const { results } = await provider.searchForUser(user, { query });
+      expect(results.map((result) => result.document.id)).toEqual([
+        document.id,
+      ]);
+    });
+
+    it("should not retry as a quoted query for short or stop word queries", async () => {
+      const team = await buildTeam();
+      const user = await buildUser({ teamId: team.id });
+      const collection = await buildCollection({
+        teamId: team.id,
+        userId: user.id,
+      });
+      await buildDocument({
+        teamId: team.id,
+        userId: user.id,
+        collectionId: collection.id,
+        title: "Box",
+        text: "Gather together inside, where it is nothing",
+      });
+
+      for (const query of ["o", "the", "The ", "it is", "to", "in", "not"]) {
+        const { total } = await provider.searchForUser(user, { query });
+        expect(total).toBe(0);
+      }
+    });
+
+    it("should not retry as a quoted query when paging past earlier results", async () => {
+      const team = await buildTeam();
+      const user = await buildUser({ teamId: team.id });
+      const collection = await buildCollection({
+        teamId: team.id,
+        userId: user.id,
+      });
+      await buildDocument({
+        teamId: team.id,
+        userId: user.id,
+        collectionId: collection.id,
+        title: "test",
+        text: "attestation",
+      });
+      await buildDocument({
+        teamId: team.id,
+        userId: user.id,
+        collectionId: collection.id,
+        title: "other",
+        text: "attestation",
+      });
+      const { results, total } = await provider.searchForUser(user, {
+        query: "test",
+        offset: 1,
+      });
+      expect(results.length).toBe(0);
       expect(total).toBe(1);
     });
 
@@ -722,6 +1104,72 @@ describe("PostgresSearchProvider", () => {
       expect(results.length).toBe(1);
       expect(results[0].ranking).toBeTruthy();
       expect(results[0].document?.id).toBe(document.id);
+    });
+
+    it("should return no results for a user with no collection or document access", async () => {
+      const team = await buildTeam();
+      const user = await buildUser({ teamId: team.id });
+      const otherUser = await buildUser({ teamId: team.id });
+      const privateCollection = await buildCollection({
+        teamId: team.id,
+        userId: otherUser.id,
+        permission: null,
+      });
+      await buildDocument({
+        teamId: team.id,
+        userId: otherUser.id,
+        collectionId: privateCollection.id,
+        title: "test",
+      });
+
+      const { results, total } = await provider.searchForUser(user, {
+        query: "test",
+      });
+
+      expect(results.length).toBe(0);
+      expect(total).toBe(0);
+    });
+
+    it("should include drafts shared with the user through a group", async () => {
+      const team = await buildTeam();
+      const user = await buildUser({ teamId: team.id });
+      const otherUser = await buildUser({ teamId: team.id });
+      const draft = await buildDraftDocument({
+        teamId: team.id,
+        userId: otherUser.id,
+        createdById: otherUser.id,
+        collectionId: null,
+        title: "group draft test",
+      });
+
+      const group = await buildGroup({
+        teamId: team.id,
+      });
+      await group.$add("user", user, {
+        through: {
+          createdById: otherUser.id,
+        },
+      });
+      await GroupMembership.create({
+        createdById: otherUser.id,
+        groupId: group.id,
+        documentId: draft.id,
+        permission: DocumentPermission.Read,
+      });
+
+      const { results } = await provider.searchForUser(user, {
+        query: "group draft",
+        filter: {
+          operator: "AND",
+          filters: [
+            { field: "archivedAt", operator: "isNull" },
+            { field: "publishedAt", operator: "isNull" },
+          ],
+        },
+      });
+
+      expect(results.length).toBe(1);
+      expect(results[0].document?.id).toBe(draft.id);
     });
   });
 
@@ -776,7 +1224,7 @@ describe("PostgresSearchProvider", () => {
       });
       const documents = await provider.searchTitlesForUser(user, {
         query: "test",
-        collectionId: collection.id,
+        filter: { field: "collectionId", operator: "eq", value: collection.id },
       });
       expect(documents.length).toBe(1);
       expect(documents[0]?.id).toBe(document.id);
@@ -817,7 +1265,13 @@ describe("PostgresSearchProvider", () => {
       });
       const documents = await provider.searchTitlesForUser(user, {
         query: "test",
-        statusFilter: [StatusFilter.Draft],
+        filter: {
+          operator: "AND",
+          filters: [
+            { field: "archivedAt", operator: "isNull" },
+            { field: "publishedAt", operator: "isNull" },
+          ],
+        },
       });
       expect(documents.length).toBe(1);
     });
@@ -848,7 +1302,13 @@ describe("PostgresSearchProvider", () => {
       });
       const documents = await provider.searchTitlesForUser(user, {
         query: "test",
-        statusFilter: [StatusFilter.Published],
+        filter: {
+          operator: "AND",
+          filters: [
+            { field: "archivedAt", operator: "isNull" },
+            { field: "publishedAt", operator: "isNotNull" },
+          ],
+        },
       });
       expect(documents.length).toBe(1);
     });
@@ -885,7 +1345,7 @@ describe("PostgresSearchProvider", () => {
       });
       const documents = await provider.searchTitlesForUser(user, {
         query: "test",
-        statusFilter: [StatusFilter.Archived],
+        filter: { field: "archivedAt", operator: "isNotNull" },
       });
       expect(documents.length).toBe(1);
     });
@@ -913,7 +1373,19 @@ describe("PostgresSearchProvider", () => {
       });
       const documents = await provider.searchTitlesForUser(user, {
         query: "test",
-        statusFilter: [StatusFilter.Archived, StatusFilter.Published],
+        filter: {
+          operator: "OR",
+          filters: [
+            { field: "archivedAt", operator: "isNotNull" },
+            {
+              operator: "AND",
+              filters: [
+                { field: "archivedAt", operator: "isNull" },
+                { field: "publishedAt", operator: "isNotNull" },
+              ],
+            },
+          ],
+        },
       });
       expect(documents.length).toBe(2);
     });
@@ -941,7 +1413,25 @@ describe("PostgresSearchProvider", () => {
       });
       const documents = await provider.searchTitlesForUser(user, {
         query: "draft",
-        statusFilter: [StatusFilter.Published, StatusFilter.Draft],
+        filter: {
+          operator: "OR",
+          filters: [
+            {
+              operator: "AND",
+              filters: [
+                { field: "archivedAt", operator: "isNull" },
+                { field: "publishedAt", operator: "isNotNull" },
+              ],
+            },
+            {
+              operator: "AND",
+              filters: [
+                { field: "archivedAt", operator: "isNull" },
+                { field: "publishedAt", operator: "isNull" },
+              ],
+            },
+          ],
+        },
       });
       expect(documents.length).toBe(2);
     });
@@ -969,7 +1459,19 @@ describe("PostgresSearchProvider", () => {
       });
       const documents = await provider.searchTitlesForUser(user, {
         query: "draft",
-        statusFilter: [StatusFilter.Draft, StatusFilter.Archived],
+        filter: {
+          operator: "OR",
+          filters: [
+            {
+              operator: "AND",
+              filters: [
+                { field: "archivedAt", operator: "isNull" },
+                { field: "publishedAt", operator: "isNull" },
+              ],
+            },
+            { field: "archivedAt", operator: "isNotNull" },
+          ],
+        },
       });
       expect(documents.length).toBe(2);
     });
@@ -1370,6 +1872,44 @@ describe("PostgresSearchProvider", () => {
     it("should not wildcard quoted queries", () => {
       expect(PostgresSearchProvider.webSearchQuery(`"this is a test"`)).toBe(
         `"this<->is<->a<->test"`
+      );
+    });
+    it("should strip interleaved trailing operator and escape characters", () => {
+      // pg-tsquery reorders trailing operators and may emit a tail like
+      // `&\` that, if stripped one character at a time in the wrong order,
+      // leaves a dangling `&` and triggers "no operand in tsquery".
+      expect(PostgresSearchProvider.webSearchQuery(`"plugins"\\&`)).toBe(
+        `"plugins"`
+      );
+    });
+
+    it("should strip a trailing or operator", () => {
+      // A trailing single quote is not converted to a join, so pg-tsquery
+      // emits a dangling "|" that triggers "no operand in tsquery".
+      expect(PostgresSearchProvider.webSearchQuery("test x|'")).toBe("test&x");
+      expect(PostgresSearchProvider.webSearchQuery("test x |'")).toBe("test&x");
+    });
+
+    it("should strip a leading join operator", () => {
+      expect(PostgresSearchProvider.webSearchQuery("' foo")).toBe("foo:*");
+    });
+
+    it("should not escape colons outside of a phrase", () => {
+      // pg-tsquery drops an unquoted colon but keeps a preceding backslash,
+      // so escaping here would leave a dangling "\" operand.
+      expect(
+        PostgresSearchProvider.webSearchQuery("hoffe, gehts gut :) bei")
+      ).toBe("(hoffe|gehts&gut)&bei:*");
+      expect(PostgresSearchProvider.webSearchQuery("sub:title:here")).toBe(
+        "sub&title&here:*"
+      );
+    });
+    it("should escape colons inside a phrase", () => {
+      expect(PostgresSearchProvider.webSearchQuery(`"sub:title:here"`)).toBe(
+        `"sub\\:title\\:here"`
+      );
+      expect(PostgresSearchProvider.webSearchQuery(`'sub:title'`)).toBe(
+        `"sub\\:title":*`
       );
     });
   });

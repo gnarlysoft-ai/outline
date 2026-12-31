@@ -1,12 +1,11 @@
 import * as React from "react";
-import { Trans } from "react-i18next";
+import { Trans, useTranslation } from "react-i18next";
 import styled from "styled-components";
 import { Backticks } from "@shared/components/Backticks";
 import { IssueStatusIcon } from "@shared/components/IssueStatusIcon";
 import { richExtensions } from "@shared/editor/nodes";
 import type { UnfurlResourceType, UnfurlResponse } from "@shared/types";
-import { IntegrationService } from "@shared/types";
-import { Avatar } from "~/components/Avatar";
+import { Avatar, AvatarSize } from "~/components/Avatar";
 import Editor from "~/components/Editor";
 import Flex from "~/components/Flex";
 import Text from "../Text";
@@ -19,22 +18,30 @@ import {
   CardContent,
   Label,
   Info,
+  Divider,
+  MetadataRow,
+  MetadataLabel,
 } from "./Components";
 
-type Props = Omit<UnfurlResponse[UnfurlResourceType.Issue], "type">;
+type Props = Omit<UnfurlResponse[UnfurlResourceType.Issue], "type"> & {
+  ref?: React.Ref<HTMLDivElement>;
+};
 
-const HoverPreviewIssue = React.forwardRef(function HoverPreviewIssue_(
-  { url, id, title, description, author, labels, state, createdAt }: Props,
-  ref: React.Ref<HTMLDivElement>
-) {
+function HoverPreviewIssue({
+  url,
+  id,
+  title,
+  description,
+  author,
+  labels,
+  state,
+  createdAt,
+  assignee,
+  dueDate,
+  ref,
+}: Props) {
+  const { t } = useTranslation();
   const authorName = author.name;
-  const urlObj = new URL(url);
-  const service =
-    urlObj.hostname === "linear.app"
-      ? IntegrationService.Linear
-      : urlObj.hostname === "github.com"
-        ? IntegrationService.GitHub
-        : IntegrationService.GitLab;
 
   return (
     <Preview as="a" href={url} target="_blank" rel="noopener noreferrer">
@@ -43,14 +50,14 @@ const HoverPreviewIssue = React.forwardRef(function HoverPreviewIssue_(
           <CardContent>
             <Flex gap={2} column>
               <Title>
-                <StyledIssueStatusIcon
-                  service={service}
-                  state={state}
-                  size={18}
-                />
+                <StyledIssueStatusIcon state={state} size={18} />
                 <span>
                   <Backticks content={title} />
-                  &nbsp;<Text type="tertiary">{id}</Text>
+                  {id && (
+                    <>
+                      &nbsp;<Text type="tertiary">{id}</Text>
+                    </>
+                  )}
                 </span>
               </Title>
               <Flex align="center" gap={6}>
@@ -75,20 +82,50 @@ const HoverPreviewIssue = React.forwardRef(function HoverPreviewIssue_(
                 </Description>
               )}
 
-              <Flex wrap gap={6} style={{ marginTop: 8 }}>
-                {labels.map((label, index) => (
-                  <Label key={index} color={label.color}>
-                    {label.name}
-                  </Label>
-                ))}
-              </Flex>
+              {(assignee || dueDate) && (
+                <>
+                  <Divider />
+
+                  {assignee && (
+                    <MetadataRow>
+                      <MetadataLabel>{t("Assignee")}</MetadataLabel>
+                      <Flex align="center" gap={6}>
+                        <Avatar
+                          src={assignee.avatarUrl}
+                          size={AvatarSize.Toast}
+                        />
+                        <Text size="small">{assignee.name}</Text>
+                      </Flex>
+                    </MetadataRow>
+                  )}
+
+                  {dueDate && (
+                    <MetadataRow>
+                      <MetadataLabel>{t("Due date")}</MetadataLabel>
+                      <Text size="small">
+                        <Time dateTime={dueDate} addSuffix />
+                      </Text>
+                    </MetadataRow>
+                  )}
+                </>
+              )}
+
+              {labels.length > 0 && (
+                <Flex wrap gap={6} style={{ marginTop: 8 }}>
+                  {labels.map((label, index) => (
+                    <Label key={index} color={label.color}>
+                      {label.name}
+                    </Label>
+                  ))}
+                </Flex>
+              )}
             </Flex>
           </CardContent>
         </Card>
       </Flex>
     </Preview>
   );
-});
+}
 
 const StyledIssueStatusIcon = styled(IssueStatusIcon)`
   margin-top: 2px;

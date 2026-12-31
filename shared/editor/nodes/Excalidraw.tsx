@@ -59,9 +59,7 @@ export default class Excalidraw extends Node {
           getAttrs: (dom: HTMLDivElement) => ({
             id: dom.id,
             data: dom.dataset.excalidraw ?? "{}",
-            width: dom.dataset.width
-              ? parseInt(dom.dataset.width, 10)
-              : null,
+            width: dom.dataset.width ? parseInt(dom.dataset.width, 10) : null,
             height: dom.dataset.height
               ? parseInt(dom.dataset.height, 10)
               : null,
@@ -84,12 +82,21 @@ export default class Excalidraw extends Node {
   }
 
   handleChangeSize =
-    ({ node, getPos }: { node: ProsemirrorNode; getPos: () => number }) =>
+    ({
+      node,
+      getPos,
+    }: {
+      node: ProsemirrorNode;
+      getPos: () => number | undefined;
+    }) =>
     ({ width, height }: { width: number; height?: number }) => {
       const { view } = this.editor;
       const { tr } = view.state;
 
       const pos = getPos();
+      if (pos === undefined) {
+        return;
+      }
       const transaction = tr
         .setNodeMarkup(pos, undefined, {
           ...node.attrs,
@@ -102,10 +109,14 @@ export default class Excalidraw extends Node {
     };
 
   handleEdit =
-    ({ getPos }: { getPos: () => number }) =>
+    ({ getPos }: { getPos: () => number | undefined }) =>
     () => {
       const { view } = this.editor;
-      const $pos = view.state.doc.resolve(getPos());
+      const pos = getPos();
+      if (pos === undefined) {
+        return;
+      }
+      const $pos = view.state.doc.resolve(pos);
       view.dispatch(view.state.tr.setSelection(new NodeSelection($pos)));
       this.editor.commands.editExcalidraw?.();
     };

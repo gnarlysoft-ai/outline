@@ -1,11 +1,14 @@
 import type { Node as ProsemirrorNode } from "prosemirror-model";
 import type { EditorView, NodeView, DecorationSource } from "prosemirror-view";
 import type { Decoration } from "prosemirror-view";
+import { isModKey } from "../../utils/keyboard";
 import { EditorStyleHelper } from "../styles/EditorStyleHelper";
+import { getEventTargetElement } from "../lib/eventTarget";
 import {
   Action,
   toggleEventPluginKey,
   toggleFoldPluginKey,
+  toggleStorageKey,
 } from "./ToggleBlock";
 
 /**
@@ -18,7 +21,6 @@ export class ToggleBlockView implements NodeView {
   private node: ProsemirrorNode;
   private view: EditorView;
   private getPos: () => number | undefined;
-  private editorProps: Record<string, unknown>;
   private boundBroadcastFoldState: (event: StorageEvent) => void;
 
   constructor(
@@ -26,13 +28,11 @@ export class ToggleBlockView implements NodeView {
     view: EditorView,
     getPos: () => number | undefined,
     decorations: readonly Decoration[],
-    _innerDecorations: DecorationSource,
-    editorProps: Record<string, unknown>
+    _innerDecorations: DecorationSource
   ) {
     this.node = node;
     this.view = view;
     this.getPos = getPos;
-    this.editorProps = editorProps;
 
     // Create DOM structure
     this.dom = document.createElement("div");
@@ -47,7 +47,7 @@ export class ToggleBlockView implements NodeView {
 
     this.contentDOM = document.createElement("div");
     this.contentDOM.className = EditorStyleHelper.toggleBlockContent;
-    this.contentDOM.addEventListener("mousedown", this.handleToggleHeadClick);
+    this.contentDOM.addEventListener("click", this.handleToggleHeadClick);
 
     this.dom.appendChild(this.button);
     this.dom.appendChild(this.contentDOM);
@@ -66,40 +66,44 @@ export class ToggleBlockView implements NodeView {
       return;
     }
 
-    this.handleToggle();
+    this.handleToggle(event);
   };
 
   private handleToggleHeadClick = (event: MouseEvent) => {
+    // When editable, clicking the title places the caret rather than toggling.
+    if (this.view.editable || event.button !== 0) {
+      return;
+    }
+
+    const target = getEventTargetElement(event);
     const head = this.contentDOM.querySelector(
       `.${EditorStyleHelper.toggleBlockHead}`
     );
-    if (!head || !head.contains(event.target as HTMLElement)) {
+    if (!target || !head || !head.contains(target)) {
       return;
     }
 
-    const pos = this.getPos();
-    if (pos === undefined) {
+    // Let interactive elements within the title handle their own clicks.
+    const interactive = target.closest("a, button, input, label");
+    if (interactive && head.contains(interactive)) {
       return;
     }
 
-    if (!this.view.editable) {
-      // pos points "before" the toggle block node
-      // pos + 1 points "before" the toggle block head node(para | heading)
-      // pos + 2 points at "start" of the toggle block head node
-      const $headPos = this.view.state.doc.resolve(pos + 2);
-      const headStartCoords = this.view.coordsAtPos($headPos.start());
-      const headEndCoords = this.view.coordsAtPos($headPos.end());
-      if (
-        event.clientX >= headStartCoords.left &&
-        event.clientX <= headEndCoords.left
-      ) {
-        event.preventDefault();
-        this.handleToggle();
-      }
+    // Selecting text within the title should not fold or unfold it.
+    if (window.getSelection()?.isCollapsed === false) {
+      return;
     }
+
+    event.preventDefault();
+    this.handleToggle(event);
   };
 
-  private handleToggle = () => {
+  /**
+   * Fold or unfold this block. With Alt held the block and every toggle block
+   * nested inside it are toggled; with the Mod key held every toggle block in
+   * the document is toggled.
+   */
+  private handleToggle = (event: MouseEvent) => {
     const pos = this.getPos();
     if (pos === undefined) {
       return;
@@ -109,22 +113,25 @@ export class ToggleBlockView implements NodeView {
       EditorStyleHelper.toggleBlockFolded
     );
 
+    const type = isFolded ? Action.UNFOLD : Action.FOLD;
+    // Omitting the position applies the action to every toggle block.
+    const action = isModKey(event)
+      ? { type }
+      : { type, at: pos, nested: event.altKey };
+
     this.view.dispatch(
       this.view.state.tr
-        .setMeta(toggleFoldPluginKey, {
-          type: isFolded ? Action.UNFOLD : Action.FOLD,
-          at: pos,
-        })
-        .setMeta(toggleEventPluginKey, {
-          type: isFolded ? Action.UNFOLD : Action.FOLD,
-          at: pos,
-        })
+        .setMeta(toggleFoldPluginKey, action)
+        .setMeta(toggleEventPluginKey, action)
     );
   };
 
   private broadcastFoldState(event: StorageEvent) {
-    const key = `${this.node.attrs.id}:${this.editorProps.userId}`;
-    if (event.key !== key || !event.newValue || !event.oldValue) {
+    if (
+      event.key !== toggleStorageKey(this.node.attrs.id) ||
+      !event.newValue ||
+      !event.oldValue
+    ) {
       return;
     }
 
@@ -167,10 +174,7 @@ export class ToggleBlockView implements NodeView {
 
   destroy() {
     this.button.removeEventListener("mousedown", this.handleToggleButtonClick);
-    this.contentDOM.removeEventListener(
-      "mousedown",
-      this.handleToggleHeadClick
-    );
+    this.contentDOM.removeEventListener("click", this.handleToggleHeadClick);
     window.removeEventListener("storage", this.boundBroadcastFoldState);
   }
 }

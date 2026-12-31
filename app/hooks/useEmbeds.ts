@@ -1,9 +1,11 @@
-import find from "lodash/find";
+import { find } from "es-toolkit/compat";
 import { useEffect, useMemo } from "react";
+import { toError } from "@shared/utils/error";
 import embeds from "@shared/editor/embeds";
 import { IntegrationType, TeamPreference } from "@shared/types";
 import type Integration from "~/models/Integration";
 import Logger from "~/utils/Logger";
+import { Hook, PluginManager } from "~/utils/PluginManager";
 import useCurrentTeam from "./useCurrentTeam";
 import useStores from "./useStores";
 
@@ -18,21 +20,17 @@ export default function useEmbeds(loadIfMissing = false) {
   const team = useCurrentTeam({ rejectOnEmpty: false });
 
   useEffect(() => {
-    async function fetchEmbedIntegrations() {
-      try {
-        await integrations.fetchAll({
-          type: IntegrationType.Embed,
-        });
-      } catch (err) {
-        Logger.error("Failed to fetch embed integrations", err);
-      }
-    }
-
-    if (!integrations.isLoaded && !integrations.isFetching && loadIfMissing) {
-      void fetchEmbedIntegrations();
+    if (loadIfMissing) {
+      integrations.fetchAll
+        .ifNeeded({ type: IntegrationType.Embed })
+        .catch((err) =>
+          Logger.error("Failed to fetch embed integrations", toError(err))
+        );
     }
   }, [integrations, loadIfMissing]);
 
+  // Plugins may register instance URL resolvers after integrations load.
+  const pluginsLoaded = PluginManager.isLoaded;
   const disabledEmbeds =
     (team?.getPreference(TeamPreference.DisabledEmbeds) as string[]) || [];
 
@@ -45,13 +43,16 @@ export default function useEmbeds(loadIfMissing = false) {
 
         if (integration?.settings) {
           e.settings = integration.settings;
+          e.instanceUrl = PluginManager.getHooks(Hook.InstanceUrl)
+            .find((hook) => hook.value.service === e.name)
+            ?.value.url(integration.settings);
         }
 
         e.disabled = disabledEmbeds.includes(e.id);
 
         return e;
       }),
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [integrations.orderedData, team?.preferences]
+    // oxlint-disable-next-line react-hooks/exhaustive-deps
+    [integrations.orderedData, team?.preferences, pluginsLoaded]
   );
 }

@@ -1200,7 +1200,7 @@ Resources:
       DesiredCount:
         Ref: MinTaskCount
       EnableECSManagedTags: false
-      HealthCheckGracePeriodSeconds: 60
+      HealthCheckGracePeriodSeconds: 600
       LoadBalancers:
         - ContainerName: outline-wiki
           ContainerPort: 3000

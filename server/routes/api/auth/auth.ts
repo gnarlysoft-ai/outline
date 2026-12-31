@@ -1,8 +1,9 @@
 import { subHours, subMinutes } from "date-fns";
-import Router from "koa-router";
-import uniqBy from "lodash/uniqBy";
+import Router from "@koa/router";
+import { uniqBy } from "es-toolkit/compat";
 import { TeamPreference } from "@shared/types";
 import { parseDomain } from "@shared/utils/domains";
+import { getActiveSessions } from "@shared/utils/sessions";
 import env from "@server/env";
 import auth from "@server/middlewares/authentication";
 import { transaction } from "@server/middlewares/transaction";
@@ -18,15 +19,19 @@ import {
   presentGroupUser,
 } from "@server/presenters";
 import ValidateSSOAccessTask from "@server/queues/tasks/ValidateSSOAccessTask";
-import type { APIContext } from "@server/types";
-import { getSessionsInCookie } from "@server/utils/authentication";
+import type { Context } from "@server/types";
+import { AuthenticationType } from "@server/types";
+import { clearCSRFCookie } from "@server/utils/csrf";
+import { getJWTPayload } from "@server/utils/jwt";
+import { SessionsCookieHelper } from "@server/utils/SessionsCookieHelper";
+import RateLimiter from "@server/utils/RateLimiter";
 import type * as T from "./schema";
 
 const router = new Router();
 
-router.post("auth.config", async (ctx: APIContext<T.AuthConfigReq>) => {
+router.post("auth.config", async (ctx: Context<T.AuthConfigReq>) => {
   // If self hosted AND there is only one team then that team becomes the
-  // brand for the knowledge base and it's guest signin option is used for the
+  // brand for the knowledge base and its guest sign-in option is used for the
   // root login page.
   if (!env.isCloudHosted) {
     const team = await Team.scope("withAuthenticationProviders").findOne({
@@ -55,7 +60,7 @@ router.post("auth.config", async (ctx: APIContext<T.AuthConfigReq>) => {
   if (domain.custom) {
     const team = await Team.scope("withAuthenticationProviders").findOne({
       where: {
-        domain: ctx.request.hostname,
+        domain: ctx.request.hostname.toLowerCase(),
       },
     });
 
@@ -115,45 +120,43 @@ router.post("auth.config", async (ctx: APIContext<T.AuthConfigReq>) => {
 });
 
 /** Authentication services that don't require SSO validation. */
-const NON_SSO_SERVICES = ["email", "passkeys"];
+const NON_SSO_SERVICES = ["email"];
 
-router.post("auth.info", auth(), async (ctx: APIContext<T.AuthInfoReq>) => {
-  const { user, service } = ctx.state.auth;
-  const sessions = getSessionsInCookie(ctx);
-  const signedInTeamIds = Object.keys(sessions);
-
-  const [team, groups, signedInTeams, availableTeams] = await Promise.all([
+router.post("auth.info", auth(), async (ctx: Context<T.AuthInfoReq>) => {
+  const { user, service, type, token } = ctx.auth;
+  const [team, groups, availableTeams] = await Promise.all([
     Team.scope("withDomains").findByPk(user.teamId, {
       rejectOnEmpty: true,
     }),
     user.groups(),
-    Team.findAll({
-      where: {
-        id: signedInTeamIds,
-      },
-    }),
     user.availableTeams(),
   ]);
+  const expiresAt =
+    type === AuthenticationType.APP
+      ? getJWTPayload(token).expiresAt
+      : undefined;
+  const rememberedTeams = await SessionsCookieHelper.reconcile(
+    ctx,
+    type === AuthenticationType.APP ? team : undefined,
+    typeof expiresAt === "string" ? new Date(expiresAt) : undefined
+  );
+  const signedInTeamIds = new Set(
+    Object.keys(getActiveSessions(SessionsCookieHelper.read(ctx)))
+  );
 
   // If the user did not _just_ sign in then we need to check if they continue
-  // to have access to the workspace they are signed into. This only applies
-  // to SSO sessions - email and passkey logins don't have associated
-  // UserAuthentication records that need validation.
-  const isOAuthSession = !service || !NON_SSO_SERVICES.includes(service);
+  // to have access to the workspace they are signed into. Passkey sessions are
+  // included so that removal at an SSO provider the user also has applies.
+  const requiresSSOValidation = !service || !NON_SSO_SERVICES.includes(service);
   if (
-    isOAuthSession &&
+    requiresSSOValidation &&
     user.lastSignedInAt &&
     user.lastSignedInAt < subHours(new Date(), 1)
   ) {
     await new ValidateSSOAccessTask()
-      .schedule(
-        {
-          userId: user.id,
-        },
-        {
-          jobId: `validate-sso:${user.id}`,
-        }
-      )
+      .schedule({
+        userId: user.id,
+      })
       .catch(() => {
         // Ignore errors from duplicate jobId when a validation is already queued
       });
@@ -167,12 +170,17 @@ router.post("auth.info", auth(), async (ctx: APIContext<T.AuthInfoReq>) => {
       team: presentTeam(team),
       groups: await Promise.all(groups.map(presentGroup)),
       groupUsers: groups.map((group) => presentGroupUser(group.groupUsers[0])),
-      collaborationToken: user.getCollaborationToken(),
-      availableTeams: uniqBy([...signedInTeams, ...availableTeams], "id").map(
+      // The collaboration token is only for the client and should not be issued
+      // to API or OAuth consumers
+      collaborationToken:
+        type === AuthenticationType.APP
+          ? user.getCollaborationToken()
+          : undefined,
+      availableTeams: uniqBy([...rememberedTeams, ...availableTeams], "id").map(
         (availableTeam) =>
           presentAvailableTeam(
             availableTeam,
-            signedInTeamIds.includes(team.id) ||
+            signedInTeamIds.has(availableTeam.id) ||
               availableTeam.id === user.teamId
           )
       ),
@@ -183,11 +191,11 @@ router.post("auth.info", auth(), async (ctx: APIContext<T.AuthInfoReq>) => {
 
 router.post(
   "auth.delete",
-  auth(),
+  auth({ type: AuthenticationType.APP }),
   transaction(),
-  async (ctx: APIContext<T.AuthDeleteReq>) => {
-    const { auth, transaction } = ctx.state;
-    const { user } = auth;
+  async (ctx: Context<T.AuthDeleteReq>) => {
+    const { auth, transaction } = ctx;
+    const { user, token } = auth;
 
     await user.rotateJwtSecret({ transaction });
     await Event.createFromContext(ctx, {
@@ -195,13 +203,18 @@ router.post(
       userId: user.id,
       data: {
         name: user.name,
+        reason: "manual",
       },
     });
+
+    void RateLimiter.clearCachedToken(token);
 
     ctx.cookies.set("accessToken", "", {
       sameSite: "lax",
       expires: subMinutes(new Date(), 1),
     });
+    clearCSRFCookie(ctx);
+    SessionsCookieHelper.logout(ctx, user.teamId);
 
     ctx.body = {
       success: true,

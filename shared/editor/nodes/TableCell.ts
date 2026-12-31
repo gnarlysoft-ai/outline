@@ -1,4 +1,4 @@
-import type { Token } from "markdown-it";
+import type Token from "markdown-it/lib/token.mjs";
 import {
   type Node as ProsemirrorNode,
   type NodeSpec,
@@ -8,32 +8,31 @@ import type { EditorState } from "prosemirror-state";
 import { Plugin, PluginKey } from "prosemirror-state";
 import { Decoration, DecorationSet } from "prosemirror-view";
 import { TableMap } from "prosemirror-tables";
-import { getCellAttrs, setCellAttrs } from "../lib/table";
+import { isRemoteTransaction } from "../lib/multiplayer";
+import { isInlineTransaction } from "../queries/isInlineTransaction";
+import {
+  getCellAttrs,
+  isValidCellAlignment,
+  isValidCellMarks,
+  setCellAttrs,
+} from "../lib/table";
+import { hasTableRole } from "../queries/table";
+import { EditorStyleHelper } from "../styles/EditorStyleHelper";
 import Node from "./Node";
-import { presetColors, rgbaToHex } from "@shared/utils/color";
-import { parseToRgb, transparentize } from "polished";
-import type { RgbaColor } from "polished/lib/types/color";
+import { cellBackgroundPresets, findPreset } from "@shared/utils/color";
 
 export default class TableCell extends Node {
-  /** The default opacity of the table cell background */
-  static opacity = 0.7;
-
-  /** Preset colors with opacity applied, used for table cell backgrounds */
-  static presetColors = presetColors.map((preset) => ({
-    hex: rgbaToHex(
-      parseToRgb(transparentize(1 - TableCell.opacity, preset.hex)) as RgbaColor
-    ),
-    name: preset.name,
-  }));
+  /** Preset colors for table cell backgrounds, each with a value per theme */
+  static presetColors = cellBackgroundPresets;
 
   /**
    * Checks if a color is one of the table cell preset colors.
    *
-   * @param color - A hex color string to check.
-   * @returns true if the color matches a preset color's hex value.
+   * @param color - A stored color to check.
+   * @returns true if the color is a preset.
    */
   static isPresetColor(color: string): boolean {
-    return TableCell.presetColors.some((c) => c.hex === color);
+    return !!findPreset(TableCell.presetColors, color);
   }
 
   get name() {
@@ -53,10 +52,12 @@ export default class TableCell extends Node {
       attrs: {
         colspan: { default: 1 },
         rowspan: { default: 1 },
-        alignment: { default: null },
+        alignment: { default: null, validate: isValidCellAlignment },
         colwidth: { default: null },
         marks: {
           default: undefined,
+          validate: (value: unknown) =>
+            isValidCellMarks(value, this.editor?.schema),
         },
       },
     };
@@ -69,7 +70,9 @@ export default class TableCell extends Node {
   parseMarkdown() {
     return {
       block: "td",
-      getAttrs: (tok: Token) => ({ alignment: tok.info }),
+      getAttrs: (tok: Token) => ({
+        alignment: isValidCellAlignment(tok.info) ? tok.info : null,
+      }),
     };
   }
 
@@ -137,9 +140,18 @@ export default class TableCell extends Node {
         state: {
           init: (_, state) => createCellDecorations(state),
           apply: (tr, pluginState, oldState, newState) => {
-            // Only recompute if document changed
             if (!tr.docChanged) {
               return pluginState;
+            }
+
+            // Local inline edits cannot change the table layout, so mapping
+            // the existing decorations is enough. Remote transactions do not
+            // reflect the shape of the change, so they always rebuild.
+            if (
+              !isRemoteTransaction(tr, newState) &&
+              isInlineTransaction(tr, hasTableRole)
+            ) {
+              return pluginState.map(tr.mapping, tr.doc);
             }
 
             return createCellDecorations(newState);
@@ -148,6 +160,25 @@ export default class TableCell extends Node {
         props: {
           decorations(state) {
             return this.getState(state);
+          },
+        },
+      }),
+      new Plugin({
+        key: new PluginKey("table-cell-active"),
+        props: {
+          decorations: (state) => {
+            const { $from } = state.selection;
+            for (let depth = $from.depth; depth > 0; depth--) {
+              const role = $from.node(depth).type.spec.tableRole;
+              if (role === "cell" || role === "header_cell") {
+                return DecorationSet.create(state.doc, [
+                  Decoration.node($from.before(depth), $from.after(depth), {
+                    class: EditorStyleHelper.tableCellActive,
+                  }),
+                ]);
+              }
+            }
+            return null;
           },
         },
       }),
@@ -170,11 +201,19 @@ export default class TableCell extends Node {
                   row.childCount === 1
                 ) {
                   const cell = row.firstChild;
-                  if (cell?.type.spec.tableRole === "cell") {
+                  if (
+                    cell?.type.spec.tableRole === "cell" ||
+                    cell?.type.spec.tableRole === "header_cell"
+                  ) {
+                    // The table, row, and cell levels are gone from the content,
+                    // so the open depths must lose them too – a slice that is
+                    // open deeper than its content is malformed and throws when
+                    // ProseMirror walks into it.
+                    const unwrapped = 3;
                     return new Slice(
                       cell.content,
-                      slice.openStart,
-                      slice.openEnd
+                      Math.max(0, slice.openStart - unwrapped),
+                      Math.max(0, slice.openEnd - unwrapped)
                     );
                   }
                 }

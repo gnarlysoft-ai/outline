@@ -323,6 +323,8 @@ export class Compute extends Construct {
       capacityProviderStrategies: [
         { capacityProvider: "FARGATE", weight: 1 },
       ],
+      // A new version updates the database before it answers health checks.
+      healthCheckGracePeriod: cdk.Duration.minutes(10),
       circuitBreaker: { enable: true, rollback: true },
     });
 

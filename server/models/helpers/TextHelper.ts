@@ -1,5 +1,5 @@
-import chunk from "lodash/chunk";
-import escapeRegExp from "lodash/escapeRegExp";
+import { chunk, escapeRegExp } from "es-toolkit/compat";
+import { errToString } from "@shared/utils/error";
 import { AttachmentPreset } from "@shared/types";
 import { isInternalUrl } from "@shared/utils/urls";
 import attachmentCreator from "@server/commands/attachmentCreator";
@@ -9,7 +9,7 @@ import { trace } from "@server/logging/tracing";
 import type { User } from "@server/models";
 import { Attachment } from "@server/models";
 import FileStorage from "@server/storage/files";
-import type { APIContext } from "@server/types";
+import type { Context } from "@server/types";
 import parseAttachmentIds from "@server/utils/parseAttachmentIds";
 import parseImages from "@server/utils/parseImages";
 
@@ -30,27 +30,28 @@ export class TextHelper {
     expiresIn = 3000
   ) {
     const attachmentIds = parseAttachmentIds(text);
+    if (!attachmentIds.length) {
+      return text;
+    }
+
+    const attachments = await Attachment.findAll({
+      where: {
+        id: attachmentIds,
+        teamId,
+      },
+    });
 
     await Promise.all(
-      attachmentIds.map(async (id) => {
-        const attachment = await Attachment.findOne({
-          where: {
-            id,
-            teamId,
-          },
-        });
+      attachments.map(async (attachment) => {
+        const signedUrl = await FileStorage.getSignedUrl(
+          attachment.key,
+          expiresIn
+        );
 
-        if (attachment) {
-          const signedUrl = await FileStorage.getSignedUrl(
-            attachment.key,
-            expiresIn
-          );
-
-          text = text.replace(
-            new RegExp(escapeRegExp(attachment.redirectUrl), "g"),
-            signedUrl
-          );
-        }
+        text = text.replace(
+          new RegExp(escapeRegExp(attachment.redirectUrl), "g"),
+          signedUrl
+        );
       })
     );
     return text;
@@ -60,13 +61,13 @@ export class TextHelper {
    * Replaces remote and base64 encoded images in the given text with attachment
    * urls and uploads the images to the storage provider.
    *
-   * @param ctx The API context
+   * @param ctx The context
    * @param markdown The text to replace the images in
    * @param user The user context
    * @returns The text with the images replaced
    */
   static async replaceImagesWithAttachments(
-    ctx: APIContext,
+    ctx: Context,
     markdown: string,
     user: User,
     options: {
@@ -76,8 +77,11 @@ export class TextHelper {
   ) {
     let output = markdown;
     const images = parseImages(markdown);
-    const timeoutPerImage = Math.floor(
-      Math.min(env.REQUEST_TIMEOUT / images.length, 10000)
+
+    // A timeout of 0 disables it in fetch, so keep at least 1ms.
+    const timeoutPerImage = Math.max(
+      1,
+      Math.floor(Math.min(env.REQUEST_TIMEOUT / images.length, 10000))
     );
     const chunks = chunk(images, 10);
 
@@ -85,9 +89,7 @@ export class TextHelper {
       await Promise.all(
         chunk.map(async (image) => {
           // Skip attempting to fetch images that are not valid urls
-          try {
-            new URL(image.src);
-          } catch (_e) {
+          if (!URL.canParse(image.src)) {
             return;
           }
 
@@ -118,7 +120,7 @@ export class TextHelper {
             }
           } catch (err) {
             Logger.warn("Failed to download image for attachment", {
-              error: err.message,
+              error: errToString(err),
               src: image.src,
             });
           }

@@ -1,7 +1,7 @@
 import { Transaction } from "sequelize";
 import { traceFunction } from "@server/logging/tracing";
 import { Document, Collection, Pin } from "@server/models";
-import type { APIContext } from "@server/types";
+import type { Context } from "@server/types";
 
 type Props = {
   /** Document which is being moved */
@@ -21,17 +21,18 @@ type Result = {
 };
 
 async function documentMover(
-  ctx: APIContext,
+  ctx: Context,
   {
     document,
-    collectionId = null,
+    collectionId,
     parentDocumentId = null,
     // convert undefined to null so parentId comparison treats them as equal
     index,
   }: Props
 ): Promise<Result> {
-  const { user } = ctx.state.auth;
-  const { transaction } = ctx.state;
+  const { user } = ctx.auth;
+  const { transaction } = ctx;
+  await Document.lockForStructureChange(document, transaction);
 
   const collectionChanged = collectionId !== document.collectionId;
   const previousCollectionId = document.collectionId;
@@ -42,19 +43,23 @@ async function documentMover(
   };
 
   // Load the current and the next collection upfront and lock them
-  const collection = await Collection.findByPk(document.collectionId!, {
-    includeDocumentStructure: true,
-    transaction,
-    lock: Transaction.LOCK.UPDATE,
-    paranoid: false,
-  });
+  const collection = await Collection.findByPkWithCtx(
+    ctx,
+    document.collectionId!,
+    {
+      includeMemberships: false,
+      includeDocumentStructure: true,
+      lock: Transaction.LOCK.NO_KEY_UPDATE,
+      paranoid: false,
+    }
+  );
 
   let newCollection = collection;
   if (collectionChanged && collectionId) {
-    newCollection = await Collection.findByPk(collectionId, {
+    newCollection = await Collection.findByPkWithCtx(ctx, collectionId, {
+      includeMemberships: false,
       includeDocumentStructure: true,
-      transaction,
-      lock: Transaction.LOCK.UPDATE,
+      lock: Transaction.LOCK.NO_KEY_UPDATE,
     });
   } else if (!collectionId) {
     newCollection = null;
@@ -105,6 +110,19 @@ async function documentMover(
     document.parentDocumentId = parentDocumentId;
     document.lastModifiedById = user.id;
     document.updatedBy = user;
+
+    // A personal collection has no drafts, so a draft moved into it is published.
+    if (newCollection?.isPersonal) {
+      const siblings = parentDocumentId
+        ? newCollection.getDocumentTree(parentDocumentId)?.children
+        : newCollection.documentStructure;
+
+      // Without an index the document is appended, as for a published move.
+      await document.publish(ctx, {
+        collectionId,
+        index: index ?? siblings?.length,
+      });
+    }
   }
 
   if (collection && document.publishedAt) {
@@ -120,11 +138,9 @@ async function documentMover(
 
     if (collectionId) {
       // Reload the collection to get relationship data
-      newCollection = await Collection.findByPk(collectionId, {
-        userId: user.id,
+      newCollection = await Collection.findByPkWithCtx(ctx, collectionId, {
         includeDocumentStructure: true,
         rejectOnEmpty: true,
-        transaction,
       });
 
       result.collections.push(newCollection);
@@ -159,7 +175,7 @@ async function documentMover(
     }
 
     // We must reload from the database to get the relationship data
-    const documents = await Document.findAll({
+    const documents = await Document.unsafeFindAll({
       where: {
         id: childDocumentIds,
       },
@@ -176,20 +192,23 @@ async function documentMover(
       })
     );
 
-    // If the document was pinned to the collection then we also need to
-    // automatically remove the pin to prevent a confusing situation where
-    // a document is pinned from another collection. Use the command to ensure
-    // the correct events are emitted.
-    const pin = await Pin.findOne({
+    // Remove pins of the moved documents to the previous collection, to prevent
+    // a document being pinned from another collection. Pins are not shown for
+    // documents in a personal collection, so pins to home are removed there too.
+    const pins = await Pin.findAll({
       where: {
-        documentId: document.id,
-        collectionId: previousCollectionId,
+        documentId: [document.id, ...childDocumentIds],
+        ...(newCollection?.isPersonal
+          ? {}
+          : { collectionId: previousCollectionId }),
       },
       transaction,
       lock: Transaction.LOCK.UPDATE,
     });
 
-    await pin?.destroyWithCtx(ctx);
+    for (const pin of pins) {
+      await pin.destroyWithCtx(ctx);
+    }
   }
 
   result.documents.push(document);

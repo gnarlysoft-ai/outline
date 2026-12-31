@@ -1,15 +1,16 @@
-import Router from "koa-router";
+import Router from "@koa/router";
 import { QueryTypes } from "sequelize";
 import auth from "@server/middlewares/authentication";
 import { rateLimiter } from "@server/middlewares/rateLimiter";
 import { transaction } from "@server/middlewares/transaction";
 import validate from "@server/middlewares/validate";
-import { OAuthAuthentication } from "@server/models";
+import { OAuthAuthentication, OAuthAuthorizationCode } from "@server/models";
 import { authorize } from "@server/policies";
 import { presentPolicies } from "@server/presenters";
 import presentOAuthAuthentication from "@server/presenters/oauthAuthentication";
 import { sequelize } from "@server/storage/database";
-import type { APIContext } from "@server/types";
+import type { Context } from "@server/types";
+import { AuthenticationType } from "@server/types";
 import { RateLimiterStrategy } from "@server/utils/RateLimiter";
 import pagination from "../middlewares/pagination";
 import * as T from "./schema";
@@ -21,8 +22,8 @@ router.post(
   auth(),
   pagination(),
   validate(T.OAuthAuthenticationsListSchema),
-  async (ctx: APIContext<T.OAuthAuthenticationsListReq>) => {
-    const { user } = ctx.state.auth;
+  async (ctx: Context<T.OAuthAuthenticationsListReq>) => {
+    const { user } = ctx.auth;
 
     const oauthAuthentications = await sequelize.query<OAuthAuthentication>(
       `
@@ -61,25 +62,34 @@ router.post(
 router.post(
   "oauthAuthentications.delete",
   rateLimiter(RateLimiterStrategy.TwentyFivePerMinute),
-  auth(),
+  auth({ type: AuthenticationType.APP }),
   validate(T.OAuthAuthenticationsDeleteSchema),
   transaction(),
-  async (ctx: APIContext<T.OAuthAuthenticationsDeleteReq>) => {
-    const { user } = ctx.state.auth;
+  async (ctx: Context<T.OAuthAuthenticationsDeleteReq>) => {
+    const { user } = ctx.auth;
     const { oauthClientId, scope } = ctx.input.body;
+    const where = {
+      userId: user.id,
+      oauthClientId,
+      ...(scope ? { scope } : {}),
+    };
+
     const oauthAuthentications = await OAuthAuthentication.findAll({
-      where: {
-        userId: user.id,
-        oauthClientId,
-        ...(scope ? { scope } : {}),
-      },
-      transaction: ctx.state.transaction,
+      where,
+      transaction: ctx.transaction,
     });
 
     for (const oauthAuthentication of oauthAuthentications) {
       authorize(user, "delete", oauthAuthentication);
-      await oauthAuthentication.destroyWithCtx(ctx);
     }
+
+    // Destroy by predicate rather than by instance, so that an authentication
+    // created by a token refresh during this request is revoked too.
+    await OAuthAuthentication.destroyWithCtx(ctx, { where });
+    await OAuthAuthorizationCode.destroy({
+      where,
+      transaction: ctx.transaction,
+    });
 
     ctx.body = {
       success: true,

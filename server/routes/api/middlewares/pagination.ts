@@ -1,8 +1,10 @@
 import querystring from "node:querystring";
 import type { Next } from "koa";
+import type { OrderItem } from "sequelize";
 import { Pagination } from "@shared/constants";
 import { InvalidRequestError } from "@server/errors";
 import type { AppContext, Pagination as PaginationType } from "@server/types";
+import { RequestHelper } from "@server/utils/RequestHelper";
 
 /**
  * Execute a paginated query, skipping the COUNT query for client requests by
@@ -58,28 +60,62 @@ export async function paginateQuery<T>(
   };
 }
 
-export default function pagination() {
+/**
+ * Build an order clause for offset pagination that sorts by the given
+ * attribute, then by primary key, so that rows which tie keep a stable order
+ * across pages.
+ *
+ * @param sort - the attribute to sort by.
+ * @param direction - the sort direction.
+ * @returns the order clause.
+ */
+export function stableOrder(sort: string, direction: string): OrderItem[] {
+  return [
+    [sort, direction],
+    ["id", direction],
+  ];
+}
+
+/**
+ * Middleware that parses and validates the limit and offset parameters of a
+ * request and stores them in ctx.state.pagination.
+ *
+ * @param options - optional settings for the middleware.
+ * @param options.defaultLimit - limit to use when the request does not set one.
+ * @returns the Koa middleware.
+ */
+export default function pagination({
+  defaultLimit = Pagination.defaultLimit,
+}: { defaultLimit?: number } = {}) {
   return async function paginationMiddleware(ctx: AppContext, next: Next) {
     const opts = {
-      defaultLimit: Pagination.defaultLimit,
+      defaultLimit,
       defaultOffset: Pagination.defaultOffset,
       maxLimit: Pagination.maxLimit,
     };
     const query = ctx.request.query;
-    const body = ctx.request.body;
-    let limit = query.limit || body.limit;
-    let offset = query.offset || body.offset;
+    const body = RequestHelper.getBodyObject(ctx.request);
+    const rawLimit = query.limit || body.limit;
+    const rawOffset = query.offset || body.offset;
 
-    if (limit && isNaN(limit)) {
+    if (rawLimit && isNaN(Number(rawLimit))) {
       throw InvalidRequestError(`Pagination limit must be a valid number`);
     }
 
-    if (offset && isNaN(offset)) {
+    if (rawOffset && isNaN(Number(rawOffset))) {
       throw InvalidRequestError(`Pagination offset must be a valid number`);
     }
 
-    limit = parseInt(limit || opts.defaultLimit, 10);
-    offset = parseInt(offset || opts.defaultOffset, 10);
+    const limit = rawLimit ? parseInteger(rawLimit) : opts.defaultLimit;
+    const offset = rawOffset ? parseInteger(rawOffset) : opts.defaultOffset;
+
+    if (isNaN(limit)) {
+      throw InvalidRequestError(`Pagination limit must be a valid number`);
+    }
+
+    if (isNaN(offset)) {
+      throw InvalidRequestError(`Pagination offset must be a valid number`);
+    }
 
     if (limit > opts.maxLimit) {
       throw InvalidRequestError(
@@ -109,3 +145,8 @@ export default function pagination() {
     return next();
   };
 }
+
+const parseInteger = (value: unknown) =>
+  typeof value === "string" || typeof value === "number"
+    ? parseInt(String(value), 10)
+    : NaN;

@@ -1,16 +1,53 @@
 import type formidable from "formidable";
-import isEmpty from "lodash/isEmpty";
+import { isEmpty } from "es-toolkit/compat";
 import { z } from "zod";
+import { PersonalCollectionId } from "@shared/constants";
+import { createFilterSchema } from "@shared/helpers/FilterHelper";
 import {
   DirectionFilter,
   DocumentPermission,
+  HeadingPrefixStyle,
   StatusFilter,
   TextEditMode,
   SortFilter,
 } from "@shared/types";
+import { DeprecationValidation, DocumentValidation } from "@shared/validations";
 import { BaseSchema } from "@server/routes/api/schema";
 import { zodIconType, zodIdType, zodShareIdType } from "@server/utils/zod";
 import { ValidateColor } from "@server/validation";
+
+const documentFilterFields = {
+  createdAt: "date",
+  updatedAt: "date",
+  publishedAt: "date",
+  archivedAt: "date",
+  title: "string",
+  templateId: "uuid",
+  collectionId: "uuid",
+  createdById: { kind: "uuid", operators: ["eq", "in"] },
+  // `userId` maps to the collaboratorIds array column and only supports
+  // membership checks.
+  userId: { kind: "uuid", operators: ["eq", "in"] },
+  // `ownerIds` maps to the ownerIds array column and only supports membership
+  // checks.
+  ownerIds: { kind: "uuid", operators: ["eq", "in"] },
+  documentId: "uuid",
+  parentDocumentId: "uuid",
+} as const;
+
+const documentListFilter = createFilterSchema(documentFilterFields);
+
+const documentsDeletedFilter = createFilterSchema({
+  deletedAt: "date",
+  deletedById: "uuid",
+} as const);
+
+// On search endpoints `documentId` scopes results to a document subtree and is
+// resolved by the route handler, which only supports `eq` and `in`.
+const documentSearchFilter = createFilterSchema({
+  ...documentFilterFields,
+  documentId: { kind: "uuid", operators: ["eq", "in"] },
+} as const);
 
 const DocumentsSortParamsSchema = z.object({
   /** Specifies the attributes by which documents will be sorted in the list */
@@ -36,7 +73,11 @@ const DocumentsSortParamsSchema = z.object({
 });
 
 const DateFilterSchema = z.object({
-  /** Date filter */
+  /**
+   * Date filter.
+   * @deprecated use `filters` with `updatedAt` and an ISO 8601 duration
+   * (`-P1D`, `-P1W`, `-P1M`, `-P1Y`) instead.
+   */
   dateFilter: z
     .union([
       z.literal("day"),
@@ -48,16 +89,28 @@ const DateFilterSchema = z.object({
 });
 
 const BaseSearchSchema = DateFilterSchema.extend({
-  /** Filter results for team based on the collection */
+  /**
+   * Filter results for team based on the collection.
+   * @deprecated use `filters` with field `collectionId` instead.
+   */
   collectionId: z.uuid().optional(),
 
-  /** Filter results based on user */
+  /**
+   * Filter results based on user.
+   * @deprecated use `filters` with field `userId` instead.
+   */
   userId: z.uuid().optional(),
 
-  /** Filter results based on content within a document and it's children */
+  /**
+   * Filter results based on content within a document and it's children.
+   * @deprecated use `filters` with field `documentId` instead.
+   */
   documentId: z.uuid().optional(),
 
-  /** Document statuses to include in results */
+  /**
+   * Document statuses to include in results.
+   * @deprecated use `filters` with `archivedAt`/`publishedAt` instead.
+   */
   statusFilter: z.enum(StatusFilter).array().optional(),
 
   /** Filter results for the team derived from shareId */
@@ -66,7 +119,7 @@ const BaseSearchSchema = DateFilterSchema.extend({
   /** Min words to be shown in the results snippets */
   snippetMinWords: z.number().prefault(20),
 
-  /** Max words to be accomodated in the results snippets */
+  /** Max words to be accommodated in the results snippets */
   snippetMaxWords: z.number().prefault(30),
 });
 
@@ -77,36 +130,75 @@ const BaseIdSchema = z.object({
 
 export const DocumentsListSchema = BaseSchema.extend({
   body: DocumentsSortParamsSchema.extend({
-    /** Id of the user who created the doc */
+    /**
+     * Id of a user who collaborated on the doc.
+     * @deprecated use `filters` with field `userId` instead.
+     */
     userId: z.uuid().optional(),
 
-    /** Alias for userId - kept for backwards compatibility */
+    /**
+     * Alias for userId - kept for backwards compatibility.
+     * @deprecated use `filters` with field `userId` instead.
+     */
     user: z.uuid().optional(),
 
-    /** Id of the collection to which the document belongs */
+    /**
+     * Id of the collection to which the document belongs.
+     * @deprecated use `filters` with field `collectionId` instead.
+     */
     collectionId: z.uuid().optional(),
 
-    /** Alias for collectionId - kept for backwards compatibility */
+    /**
+     * Alias for collectionId - kept for backwards compatibility.
+     * @deprecated use `filters` with field `collectionId` instead.
+     */
     collection: z.uuid().optional(),
 
     /** Id of the backlinked document */
     backlinkDocumentId: z.uuid().optional(),
 
-    /** Id of the parent document to which the document belongs */
+    /**
+     * Id of the parent document to which the document belongs.
+     * @deprecated use `filters` with field `parentDocumentId` instead.
+     */
     parentDocumentId: z.uuid().nullish(),
 
-    /** Document statuses to include in results */
+    /**
+     * Document statuses to include in results.
+     * @deprecated use `filters` with `archivedAt`/`publishedAt` instead.
+     */
     statusFilter: z.enum(StatusFilter).array().optional(),
+
+    /** List of filter expressions. Implicit AND between top-level entries. */
+    filters: documentListFilter.FilterListSchema.optional(),
   }),
   // Maintains backwards compatibility
-}).transform((req) => {
-  req.body.collectionId = req.body.collectionId || req.body.collection;
-  req.body.userId = req.body.userId || req.body.user;
-  delete req.body.collection;
-  delete req.body.user;
+})
+  .transform((req) => {
+    req.body.collectionId = req.body.collectionId || req.body.collection;
+    req.body.userId = req.body.userId || req.body.user;
+    delete req.body.collection;
+    delete req.body.user;
 
-  return req;
-});
+    return req;
+  })
+  .refine(
+    (req) => {
+      if (req.body.filters === undefined) {
+        return true;
+      }
+      return (
+        req.body.userId === undefined &&
+        req.body.collectionId === undefined &&
+        req.body.parentDocumentId === undefined &&
+        req.body.statusFilter === undefined
+      );
+    },
+    {
+      message:
+        "filters cannot be combined with deprecated parameters userId, collectionId, parentDocumentId, or statusFilter",
+    }
+  );
 
 export type DocumentsListReq = z.infer<typeof DocumentsListSchema>;
 
@@ -120,13 +212,25 @@ export const DocumentsArchivedSchema = BaseSchema.extend({
 export type DocumentsArchivedReq = z.infer<typeof DocumentsArchivedSchema>;
 
 export const DocumentsDeletedSchema = BaseSchema.extend({
-  body: DocumentsSortParamsSchema.extend({}),
+  body: DocumentsSortParamsSchema.extend({
+    /** Filter expression applied to the documents in the trash */
+    filters: documentsDeletedFilter.FilterListSchema.optional(),
+  }),
 });
 
 export type DocumentsDeletedReq = z.infer<typeof DocumentsDeletedSchema>;
 
 export const DocumentsViewedSchema = BaseSchema.extend({
-  body: DocumentsSortParamsSchema.extend({}),
+  body: z.object({
+    /** Sort by a column of the view record, not the document */
+    sort: z.enum(["updatedAt", "createdAt"]).prefault("updatedAt"),
+
+    /** Specifies the sort order with respect to sort field */
+    direction: z
+      .string()
+      .optional()
+      .transform((val) => (val !== "ASC" ? "DESC" : val)),
+  }),
 });
 
 export type DocumentsViewedReq = z.infer<typeof DocumentsViewedSchema>;
@@ -154,6 +258,25 @@ export const DocumentsInfoSchema = BaseSchema.extend({
 
 export type DocumentsInfoReq = z.infer<typeof DocumentsInfoSchema>;
 
+export const DocumentsInsightsSchema = BaseSchema.extend({
+  body: BaseIdSchema.extend({
+    /** Start of the insights window (inclusive). Defaults to 30 days ago. */
+    startDate: z.coerce.date().optional(),
+    /** End of the insights window (inclusive). Defaults to today. */
+    endDate: z.coerce.date().optional(),
+  }),
+}).refine(
+  (req) =>
+    !req.body.startDate ||
+    !req.body.endDate ||
+    req.body.startDate <= req.body.endDate,
+  {
+    message: "startDate must be on or before endDate",
+  }
+);
+
+export type DocumentsInsightsReq = z.infer<typeof DocumentsInsightsSchema>;
+
 export const DocumentsExportSchema = BaseSchema.extend({
   body: BaseIdSchema.extend({
     signedUrls: z.number().optional(),
@@ -175,10 +298,30 @@ export const DocumentsRestoreSchema = BaseSchema.extend({
 
 export type DocumentsRestoreReq = z.infer<typeof DocumentsRestoreSchema>;
 
+const filterIncompatibleWithLegacy = (req: {
+  body: {
+    filters?: unknown;
+    collectionId?: unknown;
+    userId?: unknown;
+    documentId?: unknown;
+    dateFilter?: unknown;
+    statusFilter?: unknown;
+  };
+}) =>
+  req.body.filters === undefined ||
+  (req.body.collectionId === undefined &&
+    req.body.userId === undefined &&
+    req.body.documentId === undefined &&
+    req.body.dateFilter === undefined &&
+    req.body.statusFilter === undefined);
+
+const filterIncompatibleWithLegacyMessage =
+  "filters cannot be combined with deprecated parameters collectionId, userId, documentId, dateFilter, or statusFilter";
+
 export const DocumentsSearchSchema = BaseSchema.extend({
   body: BaseSearchSchema.extend({
     /** Query for search */
-    query: z.string().optional(),
+    query: z.string().max(DocumentValidation.maxSearchQueryLength).optional(),
 
     /** Specifies the attributes by which search results will be sorted */
     sort: z.enum(Object.values(SortFilter) as [string, ...string[]]).optional(),
@@ -187,7 +330,12 @@ export const DocumentsSearchSchema = BaseSchema.extend({
     direction: z
       .enum(Object.values(DirectionFilter) as [string, ...string[]])
       .optional(),
+
+    /** List of filter expressions. Implicit AND between top-level entries. */
+    filters: documentSearchFilter.FilterListSchema.optional(),
   }),
+}).refine(filterIncompatibleWithLegacy, {
+  message: filterIncompatibleWithLegacyMessage,
 });
 
 export type DocumentsSearchReq = z.infer<typeof DocumentsSearchSchema>;
@@ -195,7 +343,10 @@ export type DocumentsSearchReq = z.infer<typeof DocumentsSearchSchema>;
 export const DocumentsSearchTitlesSchema = BaseSchema.extend({
   body: BaseSearchSchema.extend({
     /** Query for search */
-    query: z.string().refine((val) => val.trim() !== ""),
+    query: z
+      .string()
+      .max(DocumentValidation.maxSearchQueryLength)
+      .refine((val) => val.trim() !== ""),
 
     /** Specifies the attributes by which search results will be sorted */
     sort: z.enum(Object.values(SortFilter) as [string, ...string[]]).optional(),
@@ -204,7 +355,12 @@ export const DocumentsSearchTitlesSchema = BaseSchema.extend({
     direction: z
       .enum(Object.values(DirectionFilter) as [string, ...string[]])
       .optional(),
+
+    /** List of filter expressions. Implicit AND between top-level entries. */
+    filters: documentSearchFilter.FilterListSchema.optional(),
   }),
+}).refine(filterIncompatibleWithLegacy, {
+  message: filterIncompatibleWithLegacyMessage,
 });
 
 export type DocumentsSearchTitlesReq = z.infer<
@@ -217,10 +373,14 @@ export const DocumentsDuplicateSchema = BaseSchema.extend({
     title: z.string().optional(),
     /** Whether child documents should also be duplicated */
     recursive: z.boolean().optional(),
+    /** Whether comments should also be duplicated */
+    comments: z.boolean().optional(),
     /** Whether the new document should be published */
     publish: z.boolean().optional(),
-    /** Id of the collection to which the document should be copied */
-    collectionId: z.uuid().optional(),
+    /** Id of the collection to which the document should be copied, or "personal" for the personal collection */
+    collectionId: z
+      .union([z.uuid(), z.literal(PersonalCollectionId)])
+      .optional(),
     /** Id of the parent document to which the document should be copied */
     parentDocumentId: z.uuid().optional(),
   }),
@@ -241,11 +401,18 @@ export type DocumentsTemplatizeReq = z.infer<typeof DocumentsTemplatizeSchema>;
 
 export const DocumentsUpdateSchema = BaseSchema.extend({
   body: BaseIdSchema.extend({
+    /** The reason the document is archived or deleted. */
+    deprecatedReason: z
+      .string()
+      .trim()
+      .max(DeprecationValidation.maxReasonLength)
+      .nullish(),
+
     /** Doc title to be updated */
     title: z.string().optional(),
 
     /** Doc text to be updated */
-    text: z.string().optional(),
+    text: z.string().max(DocumentValidation.maxLength).optional(),
 
     /** Icon displayed alongside doc title */
     icon: zodIconType().nullish(),
@@ -259,6 +426,14 @@ export const DocumentsUpdateSchema = BaseSchema.extend({
     /** Boolean to denote if the doc should occupy full width */
     fullWidth: z.boolean().optional(),
 
+    /** Display preferences for the doc */
+    preferences: z
+      .object({
+        /** The style of prefix displayed before headings in the doc */
+        headingPrefix: z.enum(HeadingPrefixStyle).optional(),
+      })
+      .nullish(),
+
     /** Boolean to denote if insights should be visible on the doc */
     insightsEnabled: z.boolean().optional(),
 
@@ -268,20 +443,28 @@ export const DocumentsUpdateSchema = BaseSchema.extend({
     /** Doc template Id */
     templateId: z.uuid().nullish(),
 
-    /** Doc collection Id */
-    collectionId: z.uuid().nullish(),
+    /** Doc collection Id, or "personal" for the personal collection */
+    collectionId: z
+      .union([z.uuid(), z.literal(PersonalCollectionId)])
+      .nullish(),
+
+    /** If set, the update is rejected when the doc revision does not match */
+    lastRevision: z.number().int().nonnegative().optional(),
 
     /** @deprecated Use editMode instead */
     append: z.boolean().optional(),
 
-    /** The edit mode for text updates: "replace", "append", or "prepend" */
+    /** The edit mode for text updates: "replace", "append", "prepend", or "patch" */
     editMode: z.enum(TextEditMode).optional(),
+
+    /** The markdown text to find when using "patch" edit mode */
+    findText: z.string().optional(),
 
     /** @deprecated Version of the API to be used, remove in a few releases */
     apiVersion: z.number().optional(),
 
-    /** Whether the editing session is complete */
-    done: z.boolean().optional(),
+    /** IDs of the users that own the doc */
+    ownerIds: z.array(z.uuid()).max(DocumentValidation.maxOwners).optional(),
   }),
 })
   .refine(
@@ -294,6 +477,21 @@ export const DocumentsUpdateSchema = BaseSchema.extend({
       ),
     {
       message: "text is required when using append, prepend, or editMode",
+    }
+  )
+  .refine(
+    (req) =>
+      !(
+        req.body.editMode === TextEditMode.Patch && req.body.text === undefined
+      ),
+    {
+      message: "text is required when using patch editMode",
+    }
+  )
+  .refine(
+    (req) => !(req.body.editMode === TextEditMode.Patch && !req.body.findText),
+    {
+      message: "findText is required when using patch editMode",
     }
   )
   .transform((req) => {
@@ -309,8 +507,10 @@ export type DocumentsUpdateReq = z.infer<typeof DocumentsUpdateSchema>;
 
 export const DocumentsMoveSchema = BaseSchema.extend({
   body: BaseIdSchema.extend({
-    /** Id of collection to which the doc is supposed to be moved */
-    collectionId: z.uuid().optional().nullish(),
+    /** Id of collection to which the doc is supposed to be moved, or "personal" for the personal collection */
+    collectionId: z
+      .union([z.uuid(), z.literal(PersonalCollectionId)])
+      .nullish(),
 
     /** Parent Id, in case if the doc is moved to a new parent */
     parentDocumentId: z.uuid().nullish(),
@@ -325,13 +525,26 @@ export const DocumentsMoveSchema = BaseSchema.extend({
 export type DocumentsMoveReq = z.infer<typeof DocumentsMoveSchema>;
 
 export const DocumentsArchiveSchema = BaseSchema.extend({
-  body: BaseIdSchema,
+  body: BaseIdSchema.extend({
+    /** The reason for archiving the document. */
+    reason: z
+      .string()
+      .trim()
+      .max(DeprecationValidation.maxReasonLength)
+      .nullish(),
+  }),
 });
 
 export type DocumentsArchiveReq = z.infer<typeof DocumentsArchiveSchema>;
 
 export const DocumentsDeleteSchema = BaseSchema.extend({
   body: BaseIdSchema.extend({
+    /** The reason for deleting the document. */
+    reason: z
+      .string()
+      .trim()
+      .max(DeprecationValidation.maxReasonLength)
+      .nullish(),
     /** Whether to permanently delete the doc as opposed to soft-delete */
     permanent: z.boolean().optional(),
   }),
@@ -362,8 +575,10 @@ export const DocumentsImportSchema = BaseSchema.extend({
         ])
         .optional(),
 
-      /** Import docs to this collection */
-      collectionId: z.uuid().nullish(),
+      /** Import docs to this collection, or "personal" for the personal collection */
+      collectionId: z
+        .union([z.uuid(), z.literal(PersonalCollectionId)])
+        .nullish(),
 
       /** Import under this parent doc */
       parentDocumentId: z.uuid().nullish(),
@@ -391,7 +606,7 @@ export const DocumentsCreateSchema = BaseSchema.extend({
     title: z.string().optional(),
 
     /** Document text */
-    text: z.string().optional(),
+    text: z.string().max(DocumentValidation.maxLength).optional(),
 
     /** Icon displayed alongside doc title */
     icon: zodIconType().optional(),
@@ -405,8 +620,10 @@ export const DocumentsCreateSchema = BaseSchema.extend({
     /** Boolean to denote if the doc should be published */
     publish: z.boolean().optional(),
 
-    /** Collection to create document within  */
-    collectionId: z.uuid().nullish(),
+    /** Collection to create document within, or "personal" for the personal collection */
+    collectionId: z
+      .union([z.uuid(), z.literal(PersonalCollectionId)])
+      .nullish(),
 
     /** Index to create the document at within the collection */
     index: z.number().optional(),
@@ -427,6 +644,17 @@ export const DocumentsCreateSchema = BaseSchema.extend({
 
     /** Boolean to denote if the document should occupy full width */
     fullWidth: z.boolean().optional(),
+
+    /** Display preferences for the document */
+    preferences: z
+      .object({
+        /** The style of prefix displayed before headings in the document */
+        headingPrefix: z.enum(HeadingPrefixStyle).optional(),
+      })
+      .nullish(),
+
+    /** IDs of the users that own the document */
+    ownerIds: z.array(z.uuid()).max(DocumentValidation.maxOwners).optional(),
   }),
 }).refine(
   (req) =>
@@ -461,8 +689,18 @@ export const DocumentsAddUserSchema = BaseSchema.extend({
     userId: z.uuid(),
     /** Permission to be granted to the added user */
     permission: z.enum(DocumentPermission).optional(),
+    /** Whether the user is an owner of the document, owners can manage it */
+    owner: z.boolean().optional(),
+    /** Whether to notify the added user or group members, defaults to true */
+    notify: z.boolean().default(true),
   }),
-});
+}).refine(
+  (req) =>
+    !req.body.owner ||
+    req.body.permission === undefined ||
+    req.body.permission === DocumentPermission.Admin,
+  { message: "Owners must have the manage permission" }
+);
 
 export type DocumentsAddUserReq = z.infer<typeof DocumentsAddUserSchema>;
 
@@ -478,9 +716,9 @@ export type DocumentsRemoveUserReq = z.infer<typeof DocumentsRemoveUserSchema>;
 export const DocumentsAddGroupSchema = BaseSchema.extend({
   body: BaseIdSchema.extend({
     groupId: z.uuid(),
-    permission: z
-      .enum(DocumentPermission)
-      .prefault(DocumentPermission.ReadWrite),
+    permission: z.enum(DocumentPermission).optional(),
+    /** Whether to notify the added user or group members, defaults to true */
+    notify: z.boolean().default(true),
   }),
 });
 
@@ -496,14 +734,6 @@ export type DocumentsRemoveGroupReq = z.infer<
   typeof DocumentsRemoveGroupSchema
 >;
 
-export const DocumentsSharedWithUserSchema = BaseSchema.extend({
-  body: DocumentsSortParamsSchema,
-});
-
-export type DocumentsSharedWithUserReq = z.infer<
-  typeof DocumentsSharedWithUserSchema
->;
-
 export const DocumentsMembershipsSchema = BaseSchema.extend({
   body: BaseIdSchema.extend({
     query: z.string().optional(),
@@ -514,11 +744,3 @@ export const DocumentsMembershipsSchema = BaseSchema.extend({
 export type DocumentsMembershipsReq = z.infer<
   typeof DocumentsMembershipsSchema
 >;
-
-export const DocumentsSitemapSchema = BaseSchema.extend({
-  query: z.object({
-    shareId: zodShareIdType().optional(),
-  }),
-});
-
-export type DocumentsSitemapReq = z.infer<typeof DocumentsSitemapSchema>;

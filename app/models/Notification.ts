@@ -1,7 +1,7 @@
 import type { TFunction } from "i18next";
 import { action, computed, observable } from "mobx";
 import type { NotificationData } from "@shared/types";
-import { NotificationEventType } from "@shared/types";
+import { FileOperationState, NotificationEventType } from "@shared/types";
 import {
   collectionPath,
   commentPath,
@@ -11,6 +11,8 @@ import {
 import Collection from "./Collection";
 import Comment from "./Comment";
 import Document from "./Document";
+import FileOperation from "./FileOperation";
+import Group from "./Group";
 import User from "./User";
 import Model from "./base/Model";
 import Field from "./decorators/Field";
@@ -27,6 +29,11 @@ export type NotificationFilter =
 
 class Notification extends Model {
   static modelName = "Notification";
+
+  constructor(fields: Record<string, unknown>, store: Model["store"]) {
+    super(fields, store);
+    this.initialize(fields);
+  }
 
   static filterCategories: Record<NotificationFilter, NotificationEventType[]> =
     {
@@ -48,16 +55,21 @@ class Notification extends Model {
         NotificationEventType.UpdateDocument,
         NotificationEventType.CreateRevision,
         NotificationEventType.AddUserToDocument,
+        NotificationEventType.AddOwnerToDocument,
+        NotificationEventType.RequestDocumentAccess,
       ],
       collections: [
         NotificationEventType.CreateCollection,
         NotificationEventType.AddUserToCollection,
+        NotificationEventType.AddOwnerToCollection,
       ],
       system: [
         NotificationEventType.InviteAccepted,
         NotificationEventType.Onboarding,
         NotificationEventType.Features,
         NotificationEventType.ExportCompleted,
+        NotificationEventType.AddUserToGroup,
+        NotificationEventType.RemoveUserFromGroup,
       ],
     };
 
@@ -75,6 +87,18 @@ class Notification extends Model {
   @observable
   archivedAt: Date | null;
 
+  /**
+   * Request ID on notifications for access requests.
+   */
+  @Field
+  @observable
+  accessRequestId?: string = undefined;
+  /**
+   * Status of the associated access request.
+   */
+  @Field
+  @observable
+  accessRequestStatus?: string = undefined;
   /**
    * The user that triggered the notification.
    */
@@ -103,6 +127,28 @@ class Notification extends Model {
   @Relation(() => Collection, { onDelete: "cascade" })
   collection?: Collection;
 
+  /**
+   * The group ID that the notification is associated with.
+   */
+  groupId?: string;
+
+  /**
+   * The group that the notification is associated with.
+   */
+  @Relation(() => Group, { onDelete: "cascade" })
+  group?: Group;
+
+  /**
+   * The file operation ID that the notification is associated with.
+   */
+  fileOperationId?: string;
+
+  /**
+   * The file operation that the notification is associated with.
+   */
+  @Relation(() => FileOperation, { onDelete: "ignore" })
+  fileOperation?: FileOperation;
+
   commentId?: string;
 
   /**
@@ -128,8 +174,7 @@ class Notification extends Model {
    */
   @action
   toggleRead() {
-    this.viewedAt = this.viewedAt ? null : new Date();
-    return this.save();
+    return this.save({ viewedAt: this.viewedAt ? null : new Date() });
   }
 
   /**
@@ -143,8 +188,7 @@ class Notification extends Model {
       return;
     }
 
-    this.viewedAt = new Date();
-    return this.save();
+    return this.save({ viewedAt: new Date() });
   }
 
   /**
@@ -158,8 +202,7 @@ class Notification extends Model {
       return;
     }
 
-    this.archivedAt = new Date();
-    return this.save();
+    return this.save({ archivedAt: new Date() });
   }
 
   /**
@@ -193,27 +236,71 @@ class Notification extends Model {
         });
       case NotificationEventType.AddUserToDocument:
         return t("shared");
+      case NotificationEventType.AddOwnerToDocument:
+        return t("made you an owner of");
       case NotificationEventType.AddUserToCollection:
         return t("invited you to");
+      case NotificationEventType.AddOwnerToCollection:
+        return t("made you an owner of");
+      case NotificationEventType.AddUserToGroup:
+        return t("added you to the group");
+      case NotificationEventType.RemoveUserFromGroup:
+        return t("removed you from the group");
+      case NotificationEventType.ExportCompleted:
+        switch (this.fileOperation?.state) {
+          case FileOperationState.Complete:
+            return t("export completed");
+          case FileOperationState.Error:
+            return t("export failed");
+          default:
+            return t("export is no longer available");
+        }
+      case NotificationEventType.RequestDocumentAccess:
+        if (this.accessRequestStatus === "approved") {
+          return t("was granted access to");
+        }
+        if (this.accessRequestStatus === "dismissed") {
+          return t("requested access to");
+        }
+        return t("is requesting access to");
       default:
         return this.event;
     }
   }
 
   /**
-   * Returns the subject of the notification. This is the title of the associated
-   * document.
+   * Returns translated text for the subject of the notification. This is the
+   * name of the associated document, collection, group, or export.
    *
-   * @returns The subject
+   * @param t - The translation function.
+   * @returns The subject.
    */
-  get subject() {
+  subject(t: TFunction): string {
+    if (this.fileOperationId) {
+      return this.fileOperation?.displayName ?? t("Your");
+    }
     if (this.documentId) {
-      return this.document?.title ?? "a document";
+      return this.document?.title ?? t("a document");
     }
     if (this.collectionId) {
-      return this.collection?.name ?? "a collection";
+      return this.collection?.displayName ?? t("a collection");
     }
-    return "Unknown";
+    if (this.groupId) {
+      return this.group?.name ?? t("a group");
+    }
+    return t("Unknown");
+  }
+
+  /**
+   * Returns the URL to download the file of the notification, if available.
+   *
+   * @returns The download URL.
+   */
+  @computed
+  get downloadUrl(): string | undefined {
+    return this.fileOperation?.state === FileOperationState.Complete
+      ? this.fileOperation.downloadUrl
+      : undefined;
   }
 
   /**
@@ -231,13 +318,16 @@ class Notification extends Model {
         return this.document ? documentPath(this.document) : "";
       }
       case NotificationEventType.AddUserToCollection:
+      case NotificationEventType.AddOwnerToCollection:
       case NotificationEventType.CreateCollection: {
         const collection = this.collectionId
           ? this.store.rootStore.collections.get(this.collectionId)
           : undefined;
         return collection ? collectionPath(collection) : "";
       }
+      case NotificationEventType.RequestDocumentAccess:
       case NotificationEventType.AddUserToDocument:
+      case NotificationEventType.AddOwnerToDocument:
       case NotificationEventType.GroupMentionedInDocument:
       case NotificationEventType.MentionedInDocument: {
         return this.document?.path;
@@ -252,7 +342,7 @@ class Notification extends Model {
           : this.document?.path;
       }
       case NotificationEventType.InviteAccepted: {
-        return settingsPath("members");
+        return settingsPath("users");
       }
       case NotificationEventType.Onboarding:
       case NotificationEventType.Features: {
@@ -260,6 +350,12 @@ class Notification extends Model {
       }
       case NotificationEventType.ExportCompleted: {
         return settingsPath("export");
+      }
+      case NotificationEventType.AddUserToGroup:
+      case NotificationEventType.RemoveUserFromGroup: {
+        return this.groupId
+          ? settingsPath("groups", this.groupId, "members")
+          : "";
       }
       default:
         this.event satisfies never;

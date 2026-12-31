@@ -1,13 +1,14 @@
 import { action, observable } from "mobx";
 import { v4 as uuidv4 } from "uuid";
-import { toggleMark } from "prosemirror-commands";
 import type { Node } from "prosemirror-model";
-import { Slice } from "prosemirror-model";
+import { Fragment, Slice } from "prosemirror-model";
 import type { EditorState } from "prosemirror-state";
 import { Plugin, PluginKey, TextSelection } from "prosemirror-state";
 import { Decoration, DecorationSet } from "prosemirror-view";
 import type { WidgetProps } from "@shared/editor/lib/Extension";
 import Extension from "@shared/editor/lib/Extension";
+import { addMark } from "@shared/editor/commands/addMark";
+import { pasteIntoListItem } from "@shared/editor/commands/pasteIntoListItem";
 import { codeLanguages } from "@shared/editor/lib/code";
 import isMarkdown from "@shared/editor/lib/isMarkdown";
 import normalizePastedMarkdown from "@shared/editor/lib/markdown/normalize";
@@ -20,7 +21,12 @@ import { IconType, MentionType } from "@shared/types";
 import { determineIconType } from "@shared/utils/icon";
 import parseCollectionSlug from "@shared/utils/parseCollectionSlug";
 import parseDocumentSlug from "@shared/utils/parseDocumentSlug";
-import { isCollectionUrl, isDocumentUrl, isUrl } from "@shared/utils/urls";
+import {
+  isCollectionUrl,
+  isDocumentUrl,
+  isUrl,
+  signedUrlToAttachmentUrl,
+} from "@shared/utils/urls";
 import stores from "~/stores";
 import { PasteMenu } from "../components/PasteMenu";
 
@@ -46,28 +52,25 @@ export default class PasteHandler extends Extension {
       new Plugin({
         key: this.key,
         props: {
-          transformPastedHTML(html: string) {
+          transformPastedHTML: (html: string) => {
             if (isDropboxPaper(html)) {
               // Fixes double paragraphs when pasting from Dropbox Paper
               html = html.replace(/<div><br><\/div>/gi, "<p></p>");
             }
-            return html;
+            return this.nestStrayLists(html);
           },
+          transformPasted: (slice) => this.replaceSignedUrls(slice),
           handleDOMEvents: {
             keydown: (_, event) => {
-              if (event.key === "Shift") {
-                this.shiftKey = true;
-              }
+              this.shiftKey = event.shiftKey;
               return false;
             },
             keyup: (_, event) => {
-              if (event.key === "Shift") {
-                this.shiftKey = false;
-              }
+              this.shiftKey = event.shiftKey;
               return false;
             },
           },
-          handlePaste: (view, event: ClipboardEvent) => {
+          handlePaste: (view, event: ClipboardEvent, slice: Slice) => {
             // Do nothing if the document isn't currently editable or there is no clipboard data
             if (!view.editable || !event.clipboardData) {
               return false;
@@ -102,28 +105,41 @@ export default class PasteHandler extends Extension {
 
             if (!this.shiftKey) {
               // If the HTML on the clipboard is from Prosemirror then the best
-              // compatability is to just use the HTML parser, regardless of
+              // compatibility is to just use the HTML parser, regardless of
               // whether it "looks" like Markdown, see: outline/outline#2416
               if (html?.includes("data-pm-slice")) {
+                return pasteIntoListItem(slice)(state, dispatch);
+              }
+
+              // If the HTML on the clipboard is from Claude then the best
+              // compatibility is to just use the HTML parser.
+              if (html?.includes("font-claude-response-body")) {
                 return false;
               }
 
-              // Check if the clipboard contents can be parsed as a single url
-              if (isUrl(text)) {
-                // If there is selected text then we want to wrap it in a link to the url
+              // Check if the clipboard contents can be parsed as a single url.
+              // Trim first so surrounding whitespace from the clipboard (e.g. a
+              // trailing newline appended by the source) doesn't prevent URL
+              // detection and skip the paste menu.
+              const trimmedText = text.trim();
+              if (isUrl(trimmedText)) {
+                const href =
+                  signedUrlToAttachmentUrl(trimmedText) ?? trimmedText;
+
+                // If there is selected text then we want to wrap it in a link to
+                // the url, replacing any existing link.
                 if (!state.selection.empty) {
-                  toggleMark(this.editor.schema.marks.link, { href: text })(
-                    state,
-                    dispatch
-                  );
+                  addMark(this.editor.schema.marks.link, {
+                    href,
+                  })(state, dispatch);
                   return true;
                 }
 
                 // Is the link a link to a document? If so, we can grab the title and insert it.
-                const containsHash = text.includes("#");
+                const containsHash = trimmedText.includes("#");
 
-                if (isDocumentUrl(text)) {
-                  const slug = parseDocumentSlug(text);
+                if (isDocumentUrl(trimmedText)) {
+                  const slug = parseDocumentSlug(trimmedText);
 
                   if (slug) {
                     void stores.documents
@@ -133,7 +149,10 @@ export default class PasteHandler extends Extension {
                           return;
                         }
                         if (document) {
-                          if (state.schema.nodes.mention && !containsHash) {
+                          if (state.schema.nodes.mention) {
+                            const { hash } = new URL(trimmedText);
+                            const trimmedHash = hash.substring(1);
+
                             view.dispatch(
                               view.state.tr.replaceWith(
                                 state.selection.from,
@@ -141,20 +160,23 @@ export default class PasteHandler extends Extension {
                                 state.schema.nodes.mention.create({
                                   type: MentionType.Document,
                                   modelId: document.id,
-                                  label: document.titleWithDefault,
+                                  label: document.displayTitle,
                                   id: uuidv4(),
+                                  anchorId: trimmedHash.length
+                                    ? trimmedHash
+                                    : undefined,
                                 })
                               )
                             );
                           } else {
-                            const { hash } = new URL(text);
+                            const { hash } = new URL(trimmedText);
                             const hasEmoji =
                               determineIconType(document.icon) ===
                               IconType.Emoji;
 
-                            const title = `${
-                              hasEmoji ? document.icon + " " : ""
-                            }${document.titleWithDefault}`;
+                            const title = `${hasEmoji ? document.icon + " " : ""}${
+                              document.displayTitle
+                            }`;
 
                             this.insertLink(`${document.path}${hash}`, title);
                           }
@@ -164,11 +186,11 @@ export default class PasteHandler extends Extension {
                         if (view.isDestroyed) {
                           return;
                         }
-                        this.insertLink(text);
+                        this.insertLink(trimmedText);
                       });
                   }
-                } else if (isCollectionUrl(text)) {
-                  const slug = parseCollectionSlug(text);
+                } else if (isCollectionUrl(trimmedText)) {
+                  const slug = parseCollectionSlug(trimmedText);
 
                   if (slug) {
                     stores.collections
@@ -186,20 +208,20 @@ export default class PasteHandler extends Extension {
                                 state.schema.nodes.mention.create({
                                   type: MentionType.Collection,
                                   modelId: collection.id,
-                                  label: collection.name,
+                                  label: collection.displayName,
                                   id: uuidv4(),
                                 })
                               )
                             );
                           } else {
-                            const { hash } = new URL(text);
+                            const { hash } = new URL(trimmedText);
                             const hasEmoji =
                               determineIconType(collection.icon) ===
                               IconType.Emoji;
 
-                            const title = `${
-                              hasEmoji ? collection.icon + " " : ""
-                            }${collection.name}`;
+                            const title = `${hasEmoji ? collection.icon + " " : ""}${
+                              collection.displayName
+                            }`;
 
                             this.insertLink(`${collection.path}${hash}`, title);
                           }
@@ -209,11 +231,11 @@ export default class PasteHandler extends Extension {
                         if (view.isDestroyed) {
                           return;
                         }
-                        this.insertLink(text);
+                        this.insertLink(trimmedText);
                       });
                   }
                 } else {
-                  this.insertLink(text);
+                  this.insertLink(href);
                 }
 
                 return true;
@@ -230,7 +252,7 @@ export default class PasteHandler extends Extension {
                             vscodeMeta.mode
                           )
                             ? vscodeMeta.mode
-                            : null,
+                            : "none",
                         })
                       )
                       .insertText(text)
@@ -240,19 +262,17 @@ export default class PasteHandler extends Extension {
 
                 if (supportsCodeMark) {
                   event.preventDefault();
-                  view.dispatch(
-                    state.tr
-                      .insertText(
-                        text,
-                        state.selection.from,
-                        state.selection.to
-                      )
-                      .addMark(
-                        state.selection.from,
-                        state.selection.to + text.length,
-                        state.schema.marks.code_inline.create()
-                      )
-                  );
+                  const { from, to } = state.selection;
+                  const tr = state.tr.insertText(text, from, to);
+                  if (text.length > 0) {
+                    // The inserted text now spans from the selection start
+                    tr.addMark(
+                      from,
+                      from + text.length,
+                      state.schema.marks.code_inline.create()
+                    );
+                  }
+                  view.dispatch(tr);
                   return true;
                 }
               }
@@ -263,7 +283,8 @@ export default class PasteHandler extends Extension {
             if (
               (isMarkdown(text) &&
                 !isDropboxPaper(html) &&
-                !isContainingImage(html)) ||
+                !isContainingImage(html) &&
+                !isContainingTable(html)) ||
               pasteCodeLanguage === "markdown" ||
               this.shiftKey ||
               !html
@@ -278,7 +299,7 @@ export default class PasteHandler extends Extension {
                 return false;
               }
 
-              const slice = paste.slice(0);
+              const slice = this.replaceSignedUrls(paste.slice(0));
               const tr = view.state.tr;
 
               // If the pasted content is a single paragraph then we slice
@@ -314,7 +335,7 @@ export default class PasteHandler extends Extension {
         },
         state: {
           init: () => DecorationSet.empty,
-          apply: (tr, set) => {
+          apply: (tr, set, _oldState, newState) => {
             let mapping = tr.mapping;
 
             // See if the transaction adds or removes any placeholders
@@ -340,7 +361,7 @@ export default class PasteHandler extends Extension {
               return DecorationSet.create(tr.doc, decorations);
             }
 
-            if (hasDecorations && (isRemoteTransaction(tr) || meta)) {
+            if (hasDecorations && (isRemoteTransaction(tr, newState) || meta)) {
               try {
                 mapping = recreateTransform(tr.before, tr.doc, {
                   complexSteps: true,
@@ -382,6 +403,38 @@ export default class PasteHandler extends Extension {
   private hidePasteMenu = action(() => {
     this.state.open = false;
   });
+
+  /**
+   * Moves a list that is a direct child of another list into the preceding
+   * list item, so that it is parsed as a nested list and not as a new empty
+   * item.
+   *
+   * @param html the HTML to transform.
+   * @returns the HTML with stray nested lists moved into list items.
+   */
+  private nestStrayLists(html: string): string {
+    if (!/<[ou]l[\s>]/i.test(html)) {
+      return html;
+    }
+
+    // A template keeps fragments such as a bare <tr> that a full document drops.
+    const template = document.createElement("template");
+    template.innerHTML = html;
+    const strayLists = template.content.querySelectorAll(
+      ":is(ul, ol) > ul, :is(ul, ol) > ol"
+    );
+    if (!strayLists.length) {
+      return html;
+    }
+
+    strayLists.forEach((list) => {
+      const previous = list.previousElementSibling;
+      if (previous?.tagName === "LI") {
+        previous.appendChild(list);
+      }
+    });
+    return template.innerHTML;
+  }
 
   private insertLink(href: string, title?: string) {
     const { view } = this.editor;
@@ -465,6 +518,51 @@ export default class PasteHandler extends Extension {
       );
     }
   };
+
+  /**
+   * Replaces signed attachment urls in the slice with stable attachment urls,
+   * as signed urls expire and must not be stored in the document.
+   *
+   * @param slice The pasted slice.
+   * @returns The slice with signed urls replaced.
+   */
+  private replaceSignedUrls(slice: Slice): Slice {
+    const replaceUrl = (value: unknown) =>
+      typeof value === "string" ? signedUrlToAttachmentUrl(value) : undefined;
+
+    const mapFragment = (fragment: Fragment): Fragment => {
+      const nodes: Node[] = [];
+
+      fragment.forEach((node) => {
+        const marks = node.marks.map((mark) => {
+          const href = replaceUrl(mark.attrs.href);
+          return href ? mark.type.create({ ...mark.attrs, href }) : mark;
+        });
+
+        if (node.isText) {
+          nodes.push(node.mark(marks));
+          return;
+        }
+
+        const attrs = { ...node.attrs };
+        for (const name of ["src", "href"]) {
+          const url = replaceUrl(attrs[name]);
+          if (url) {
+            attrs[name] = url;
+          }
+        }
+        nodes.push(node.type.create(attrs, mapFragment(node.content), marks));
+      });
+
+      return Fragment.from(nodes);
+    };
+
+    return new Slice(
+      mapFragment(slice.content),
+      slice.openStart,
+      slice.openEnd
+    );
+  }
 
   private handleList(listNode: Node) {
     const { view, schema } = this.editor;
@@ -620,6 +718,17 @@ function isDropboxPaper(html: string): boolean {
  */
 function isContainingImage(html: string): boolean {
   return html?.includes("<img");
+}
+
+/**
+ * Checks if the HTML string contains a table. The plain text alternative on the
+ * clipboard cannot describe a table, so the HTML must be parsed instead.
+ *
+ * @param html The HTML string to check.
+ * @returns True if the HTML string contains a table.
+ */
+function isContainingTable(html: string): boolean {
+  return html?.includes("<table");
 }
 
 function sliceSingleNode(slice: Slice) {

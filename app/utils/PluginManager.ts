@@ -1,6 +1,14 @@
-import isArray from "lodash/isArray";
-import sortBy from "lodash/sortBy";
-import { action, observable } from "mobx";
+import { isArray, sortBy } from "es-toolkit/compat";
+import { action, makeObservable, observable, runInAction } from "mobx";
+import type { IObservableArray } from "mobx";
+import type {
+  IntegrationService,
+  IntegrationSettings,
+  IntegrationType,
+  MentionType,
+  PlanFeature,
+} from "@shared/types";
+import type Integration from "~/models/Integration";
 import type Team from "~/models/Team";
 import type User from "~/models/User";
 import type { LazyComponent } from "~/components/LazyLoad";
@@ -15,12 +23,14 @@ export enum Hook {
   Settings = "settings",
   Imports = "imports",
   Icon = "icon",
+  MentionProvider = "mentionProvider",
+  InstanceUrl = "instanceUrl",
 }
 
 /**
  * A map of plugin types to their values, each plugin type has a different shape of value.
  */
-type PluginValueMap = {
+export type PluginValueMap = {
   [Hook.Settings]: {
     /** The group in settings sidebar this plugin belongs to. */
     group: string;
@@ -34,6 +44,10 @@ type PluginValueMap = {
     description?: string;
     /** Whether the plugin is enabled in the current context. */
     enabled?: (team: Team, user: User) => boolean;
+    /** The plan feature needed for this page. Without it, an upsell page shows instead. */
+    entitlement?: PlanFeature;
+    /** Whether the page is only an upsell, removed when a real page needs the same entitlement. */
+    placeholder?: boolean;
   };
   [Hook.Imports]: {
     /** The title of the import. */
@@ -42,10 +56,32 @@ type PluginValueMap = {
     subtitle: string;
     /** An icon to denote the kind of import. */
     icon: React.ReactElement;
-    /** Trigger for the import. */
-    action: React.ReactElement;
+    /**
+     * A hook that returns the handler that starts the import, and the reason
+     * the import is unavailable, if any.
+     */
+    useAction: () => { onClick: () => void; disabledReason?: string };
   };
   [Hook.Icon]: React.ElementType;
+  [Hook.MentionProvider]: {
+    /** The integration service that this provider handles. */
+    service: IntegrationService;
+    /** Whether the URL belongs to the integration. */
+    isMentionable: (url: URL, integration: Integration) => boolean;
+    /** The mention type of the URL, or undefined if it cannot be mentioned. */
+    mentionType: (
+      url: URL,
+      integration: Integration
+    ) => MentionType | undefined;
+  };
+  [Hook.InstanceUrl]: {
+    /** The integration service that this resolver is used for. */
+    service: IntegrationService;
+    /** Returns the URL of the instance that the integration is configured with. */
+    url: (
+      settings: IntegrationSettings<IntegrationType.Embed>
+    ) => string | undefined;
+  };
 };
 
 export type Plugin<T extends Hook> = {
@@ -117,7 +153,8 @@ export class PluginManager {
    * @returns A list of plugins
    */
   public static getHooks<T extends Hook>(type: T) {
-    return sortBy(this.plugins.get(type) || [], "priority") as Plugin<T>[];
+    const plugins = this.plugins.get(type) ?? [];
+    return sortBy([...plugins], "priority") as Plugin<T>[];
   }
 
   /**
@@ -143,14 +180,28 @@ export class PluginManager {
 
     const r = import.meta.glob("../../plugins/*/client/index.{ts,js,tsx,jsx}");
     await Promise.all(Object.keys(r).map((key: string) => r[key]()));
-    this.loaded = true;
+    runInAction(() => {
+      this.loaded = true;
+    });
   }
 
-  private static plugins = observable.map<Hook, Plugin<Hook>[]>();
+  /**
+   * Whether all plugin client modules have finished loading.
+   */
+  public static get isLoaded(): boolean {
+    return this.loaded;
+  }
+
+  private static plugins = observable.map<
+    Hook,
+    IObservableArray<Plugin<Hook>>
+  >();
 
   @observable
   private static loaded = false;
 }
+
+makeObservable(PluginManager);
 
 /**
  * Convenience hook to get the value for a specific plugin and type.

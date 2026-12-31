@@ -1,14 +1,20 @@
-import uniq from "lodash/uniq";
-import uniqBy from "lodash/uniqBy";
+import { uniq, uniqBy } from "es-toolkit/compat";
 import { Op } from "sequelize";
 import {
   NotificationEventType,
   MentionType,
   SubscriptionType,
+  UserRole,
 } from "@shared/types";
 import Logger from "@server/logging/Logger";
 import type { Document, Collection } from "@server/models";
-import { User, Subscription, Comment, View } from "@server/models";
+import {
+  User,
+  Subscription,
+  Comment,
+  Notification,
+  View,
+} from "@server/models";
 import { canUserAccessDocument } from "@server/utils/permissions";
 import { ProsemirrorHelper } from "./ProsemirrorHelper";
 
@@ -25,11 +31,15 @@ export default class NotificationHelper {
     eventType: NotificationEventType
   ): Promise<User[]> => {
     // Find all the users that have notifications enabled for this event
-    // type at all and aren't the one that performed the action.
+    // type at all and aren't the one that performed the action. Guests are
+    // excluded as they cannot read collections without a membership.
     let recipients = await User.findAll({
       where: {
         id: {
           [Op.ne]: collection.createdById,
+        },
+        role: {
+          [Op.ne]: UserRole.Guest,
         },
         teamId: collection.teamId,
       },
@@ -62,7 +72,7 @@ export default class NotificationHelper {
     // comment and all replies to it).
     if (comment.parentCommentId) {
       const contextComments = await Comment.findAll({
-        attributes: ["createdById", "data"],
+        attributes: ["id", "createdById", "createdAt", "data"],
         where: {
           [Op.or]: [
             { id: comment.parentCommentId },
@@ -81,10 +91,16 @@ export default class NotificationHelper {
         )
         .map((mention) => mention.modelId);
 
+      const unsubscribedUserIds = await this.getUsersUnsubscribedFromThread(
+        document.id,
+        contextComments
+      );
       const userIdsInThread = uniq([
         ...createdUserIdsInThread,
         ...mentionedUserIdsInThread,
-      ]).filter((userId) => userId !== actorId);
+      ]).filter(
+        (userId) => userId !== actorId && !unsubscribedUserIds.has(userId)
+      );
 
       recipients = await User.findAll({
         where: {
@@ -108,26 +124,28 @@ export default class NotificationHelper {
       });
     }
 
+    recipients = recipients.filter((recipient) => !recipient.isSuspended);
+
+    // Recipients that viewed the document since the comment was made do not
+    // need a notification.
+    const views = recipients.length
+      ? await View.findAll({
+          attributes: ["userId"],
+          where: {
+            userId: recipients.map((recipient) => recipient.id),
+            documentId: document.id,
+            updatedAt: {
+              [Op.gt]: comment.createdAt,
+            },
+          },
+        })
+      : [];
+    const viewedUserIds = new Set(views.map((view) => view.userId));
+
     const filtered: User[] = [];
 
     for (const recipient of recipients) {
-      if (recipient.isSuspended) {
-        continue;
-      }
-
-      // If this recipient has viewed the document since the comment was made
-      // then we can avoid sending them a useless notification, yay.
-      const view = await View.findOne({
-        where: {
-          userId: recipient.id,
-          documentId: document.id,
-          updatedAt: {
-            [Op.gt]: comment.createdAt,
-          },
-        },
-      });
-
-      if (view) {
+      if (viewedUserIds.has(recipient.id)) {
         Logger.info(
           "processor",
           `suppressing notification to ${recipient.id} because doc viewed`
@@ -144,6 +162,86 @@ export default class NotificationHelper {
     }
 
     return filtered;
+  };
+
+  /**
+   * Get the users who unsubscribed from the document and were not involved in
+   * the thread after they unsubscribed. A user is involved when they comment in
+   * the thread, or are mentioned in a comment in the thread.
+   *
+   * @param documentId The id of the document the thread belongs to.
+   * @param comments The comments in the thread.
+   * @returns The ids of the users that unsubscribed.
+   */
+  public static getUsersUnsubscribedFromThread = async (
+    documentId: string,
+    comments: Comment[]
+  ): Promise<Set<string>> => {
+    const deletedSubscriptions = await Subscription.findAll({
+      attributes: ["userId", "deletedAt"],
+      where: {
+        documentId,
+        event: SubscriptionType.Document,
+        deletedAt: { [Op.ne]: null },
+      },
+      paranoid: false,
+    });
+    if (!deletedSubscriptions.length) {
+      return new Set();
+    }
+
+    // Mention notifications record when a user was mentioned, including in edits.
+    const mentions = await Notification.unscoped().findAll({
+      attributes: ["userId", "createdAt"],
+      where: {
+        event: NotificationEventType.MentionedInComment,
+        userId: deletedSubscriptions.map((subscription) => subscription.userId),
+        commentId: comments.map((comment) => comment.id),
+      },
+    });
+
+    return new Set(
+      deletedSubscriptions
+        .filter(
+          ({ userId, deletedAt }) =>
+            !!deletedAt &&
+            !comments.some(
+              (comment) =>
+                comment.createdById === userId && comment.createdAt > deletedAt
+            ) &&
+            !mentions.some(
+              (mention) =>
+                mention.userId === userId && mention.createdAt > deletedAt
+            )
+        )
+        .map((subscription) => subscription.userId)
+    );
+  };
+
+  /**
+   * Get the users who unsubscribed from a collection. An unsubscribe is stored
+   * as a deleted collection subscription.
+   *
+   * @param collectionId The id of the collection.
+   * @param userId An optional user id to limit the check to.
+   * @returns The ids of the users that unsubscribed.
+   */
+  public static getUsersUnsubscribedFromCollection = async (
+    collectionId: string,
+    userId?: string
+  ): Promise<string[]> => {
+    const subscriptions = await Subscription.findAll({
+      attributes: ["userId"],
+      where: {
+        collectionId,
+        ...(userId ? { userId } : {}),
+        event: SubscriptionType.Document,
+        deletedAt: { [Op.ne]: null },
+      },
+      paranoid: false,
+    });
+
+    return subscriptions.map((subscription) => subscription.userId);
   };
 
   /**
@@ -169,10 +267,14 @@ export default class NotificationHelper {
     let recipients: User[];
 
     if (notificationType === NotificationEventType.PublishDocument) {
+      const unsubscribedUserIds = document.collectionId
+        ? await this.getUsersUnsubscribedFromCollection(document.collectionId)
+        : [];
+
       recipients = await User.findAll({
         where: {
           id: {
-            [Op.ne]: actorId,
+            [Op.notIn]: [actorId, ...unsubscribedUserIds],
           },
           teamId: document.teamId,
           notificationSettings: {
@@ -184,29 +286,53 @@ export default class NotificationHelper {
       const userFilter = { userId: { [Op.ne]: actorId } };
       const userInclude = [{ association: "user" as const, required: true }];
 
-      const [collectionSubs, documentSubs] = await Promise.all([
-        document.collectionId
-          ? Subscription.findAll({
-              where: {
-                ...userFilter,
-                event: SubscriptionType.Document,
-                collectionId: document.collectionId,
-              },
-              include: userInclude,
-            })
-          : [],
-        Subscription.findAll({
-          where: {
-            ...userFilter,
-            event: SubscriptionType.Document,
-            documentId: document.id,
-          },
-          include: userInclude,
-        }),
-      ]);
+      const [collectionSubs, documentSubs]: Subscription[][] =
+        await Promise.all([
+          document.collectionId
+            ? Subscription.findAll({
+                where: {
+                  ...userFilter,
+                  event: SubscriptionType.Document,
+                  collectionId: document.collectionId,
+                },
+                include: userInclude,
+              })
+            : [],
+          Subscription.findAll({
+            where: {
+              ...userFilter,
+              event: SubscriptionType.Document,
+              documentId: document.id,
+            },
+            include: userInclude,
+          }),
+        ]);
+
+      // A document opt-out takes precedence over an older collection subscription.
+      const optedOut = collectionSubs.length
+        ? await Subscription.findAll({
+            attributes: ["userId", "deletedAt"],
+            where: {
+              event: SubscriptionType.Document,
+              documentId: document.id,
+              userId: collectionSubs.map((s) => s.userId),
+              deletedAt: { [Op.ne]: null },
+            },
+            paranoid: false,
+          })
+        : [];
+      const activeCollectionSubs = collectionSubs.filter(
+        (collectionSub) =>
+          !optedOut.some(
+            (optOut) =>
+              optOut.userId === collectionSub.userId &&
+              !!optOut.deletedAt &&
+              optOut.deletedAt > collectionSub.updatedAt
+          )
+      );
 
       recipients = uniqBy(
-        [...collectionSubs, ...documentSubs].map((s) => s.user),
+        [...activeCollectionSubs, ...documentSubs].map((s) => s.user),
         (user) => user.id
       );
     }

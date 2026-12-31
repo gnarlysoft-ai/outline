@@ -1,3 +1,4 @@
+import { isPast } from "date-fns";
 import { computed, observable } from "mobx";
 import type { NavigationNode, PublicTeam } from "@shared/types";
 import type SharesStore from "~/stores/SharesStore";
@@ -12,8 +13,14 @@ import type { Searchable } from "./interfaces/Searchable";
 class Share extends Model implements Searchable {
   static modelName = "Share";
 
+  constructor(fields: Record<string, unknown>, store: SharesStore) {
+    super(fields, store);
+    this.initialize(fields);
+  }
+
   store: SharesStore;
 
+  /** Whether the share is published. This ignores expiry, prefer `isActive` to check if the link works. */
   @Field
   @observable
   published: boolean;
@@ -61,7 +68,7 @@ class Share extends Model implements Searchable {
   documentUrl: string;
 
   @observable
-  lastAccessedAt: string | null | undefined;
+  lastAccessedAt: string | null | undefined = undefined;
 
   @observable
   url: string;
@@ -72,11 +79,30 @@ class Share extends Model implements Searchable {
 
   @Field
   @observable
+  allowSubscriptions: boolean;
+
+  @Field
+  @observable
   showLastUpdated: boolean;
 
   @Field
   @observable
   showTOC: boolean;
+
+  /** Custom branding title to display on the shared page, supersedes team name. */
+  @Field
+  @observable
+  title: string | null;
+
+  /** Custom branding icon URL to display on the shared page, supersedes team avatar. */
+  @Field
+  @observable
+  iconUrl: string | null;
+
+  /** The time after which the public link stops working, if any. */
+  @Field
+  @observable
+  expiresAt: string | null;
 
   @observable
   views: number;
@@ -85,9 +111,14 @@ class Share extends Model implements Searchable {
   @Relation(() => User, { onDelete: "null" })
   createdBy: User;
 
-  @computed
-  get title(): string {
-    return this.sourceTitle ?? this.documentTitle;
+  /** Whether the expiry date has passed, not computed as time is not observable. */
+  get isExpired(): boolean {
+    return this.expiresAt ? isPast(new Date(this.expiresAt)) : false;
+  }
+
+  /** Whether the share is published and its public link still works. */
+  get isActive(): boolean {
+    return this.published && !this.isExpired;
   }
 
   @computed
@@ -97,7 +128,7 @@ class Share extends Model implements Searchable {
 
   @computed
   get searchContent(): string[] {
-    return [this.title];
+    return [this.sourceTitle ?? this.documentTitle];
   }
 
   @computed

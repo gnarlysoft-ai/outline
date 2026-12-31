@@ -1,14 +1,21 @@
+import { toError } from "@shared/utils/error";
 import auth from "@server/middlewares/authentication";
-import Router from "koa-router";
+import Router from "@koa/router";
 import * as T from "./schema";
 import apexAuthRedirect from "@server/middlewares/apexAuthRedirect";
-import type { APIContext } from "@server/types";
+import type { Context } from "@server/types";
 import validate from "@server/middlewares/validate";
-import { FigmaUtils } from "plugins/figma/shared/FigmaUtils";
+import {
+  FigmaOAuthNonceCookie,
+  FigmaUtils,
+} from "plugins/figma/shared/FigmaUtils";
 import { transaction } from "@server/middlewares/transaction";
 import Logger from "@server/logging/Logger";
 import { IntegrationService, IntegrationType } from "@shared/types";
+import { ValidationError } from "@server/errors";
 import { Integration, IntegrationAuthentication } from "@server/models";
+import { afterCommit } from "@server/storage/transaction";
+import { verifyOAuthStateNonce } from "@server/utils/oauth";
 import { addSeconds } from "date-fns";
 import { Figma } from "../figma";
 import UploadIntegrationLogoTask from "@server/queues/tasks/UploadIntegrationLogoTask";
@@ -29,8 +36,8 @@ router.get(
     getErrorPath: () => FigmaUtils.errorUrl("unauthenticated"),
   }),
   transaction(),
-  async (ctx: APIContext<T.FigmaCallbackReq>) => {
-    const { code, error } = ctx.input.query;
+  async (ctx: Context<T.FigmaCallbackReq>) => {
+    const { code, error, state } = ctx.input.query;
 
     // Check error after any sub-domain redirection. Otherwise, the user will be redirected to the root domain.
     if (error) {
@@ -38,8 +45,15 @@ router.get(
       return;
     }
 
-    const { user } = ctx.state.auth;
-    const { transaction } = ctx.state;
+    const parsedState = FigmaUtils.parseState(state);
+    if (!parsedState) {
+      throw ValidationError("Invalid state");
+    }
+
+    verifyOAuthStateNonce(ctx, FigmaOAuthNonceCookie, parsedState.nonce);
+
+    const { user } = ctx.auth;
+    const { transaction } = ctx;
 
     try {
       // validation middleware ensures that code is non-null at this point.
@@ -81,16 +95,20 @@ router.get(
         { transaction }
       );
 
-      transaction.afterCommit(async () => {
-        await new UploadIntegrationLogoTask().schedule({
+      await afterCommit(transaction, () =>
+        new UploadIntegrationLogoTask().schedule({
           integrationId: integration.id,
           logoUrl: figmaAccount.img_url,
-        });
-      });
+          settingsPath: ["figma", "account", "avatarUrl"],
+        })
+      );
 
       ctx.redirect(FigmaUtils.successUrl());
     } catch (err) {
-      Logger.error("Encountered error during Figma OAuth callback", err);
+      Logger.error(
+        "Encountered error during Figma OAuth callback",
+        toError(err)
+      );
       ctx.redirect(FigmaUtils.errorUrl("unknown"));
     }
   }

@@ -1,10 +1,11 @@
 import fs from "fs-extra";
-import truncate from "lodash/truncate";
+import { truncate } from "es-toolkit/compat";
+import { Op } from "sequelize";
+import type { WhereOptions } from "sequelize";
+import { toError } from "@shared/utils/error";
 import type { NavigationNode } from "@shared/types";
 import { FileOperationState, NotificationEventType } from "@shared/types";
 import { bytesToHumanReadable } from "@shared/utils/files";
-import ExportFailureEmail from "@server/emails/templates/ExportFailureEmail";
-import ExportSuccessEmail from "@server/emails/templates/ExportSuccessEmail";
 import env from "@server/env";
 import { ValidationError } from "@server/errors";
 import Logger from "@server/logging/Logger";
@@ -14,21 +15,23 @@ import {
   Document,
   Event,
   FileOperation,
-  Team,
+  Notification,
   User,
 } from "@server/models";
 import fileOperationPresenter from "@server/presenters/fileOperation";
+import { sequelizeReadOnly } from "@server/storage/database";
 import FileStorage from "@server/storage/files";
 import { BaseTask, TaskPriority } from "./base/BaseTask";
-import { Op } from "sequelize";
-import { sequelizeReadOnly } from "@server/storage/database";
-import type { WhereOptions } from "sequelize";
 
 type Props = {
   fileOperationId: string;
 };
 
 export default abstract class ExportTask extends BaseTask<Props> {
+  protected jobId({ fileOperationId }: Props) {
+    return `export:${fileOperationId}`;
+  }
+
   /**
    * Transforms the data to be exported, uploads, and notifies user.
    *
@@ -39,10 +42,9 @@ export default abstract class ExportTask extends BaseTask<Props> {
     const fileOperation = await FileOperation.findByPk(fileOperationId, {
       rejectOnEmpty: true,
     });
-    const [team, user] = await Promise.all([
-      Team.findByPk(fileOperation.teamId, { rejectOnEmpty: true }),
-      User.findByPk(fileOperation.userId, { rejectOnEmpty: true }),
-    ]);
+    const user = await User.findByPk(fileOperation.userId, {
+      rejectOnEmpty: true,
+    });
 
     let filePath: string | undefined;
     let readStream: fs.ReadStream | undefined;
@@ -80,30 +82,13 @@ export default abstract class ExportTask extends BaseTask<Props> {
         url,
       });
 
-      if (user.subscribedToEventType(NotificationEventType.ExportCompleted)) {
-        await new ExportSuccessEmail({
-          to: user.email,
-          language: user.language,
-          userId: user.id,
-          id: fileOperation.id,
-          teamUrl: team.url,
-          teamId: team.id,
-        }).schedule();
-      }
+      await this.createNotification(fileOperation, user);
     } catch (error) {
       await this.updateFileOperation(fileOperation, {
         state: FileOperationState.Error,
-        error,
+        error: toError(error),
       });
-      if (user.subscribedToEventType(NotificationEventType.ExportCompleted)) {
-        await new ExportFailureEmail({
-          to: user.email,
-          language: user.language,
-          userId: user.id,
-          teamUrl: team.url,
-          teamId: team.id,
-        }).schedule();
-      }
+      await this.createNotification(fileOperation, user);
       throw error;
     } finally {
       // Destroy the read stream first to release the file handle before deletion
@@ -123,37 +108,45 @@ export default abstract class ExportTask extends BaseTask<Props> {
     user: User
   ): Promise<string> {
     if (fileOperation.documentId) {
-      const document = await Document.findByPk(fileOperation.documentId!, {
-        include: {
-          model: Collection.scope("withDocumentStructure"),
-          as: "collection",
-        },
-        rejectOnEmpty: true,
-      });
-
-      const documentStructure = document.collection?.getDocumentTree(
-        document.id
+      const document = await sequelizeReadOnly.transaction((transaction) =>
+        Document.findByPk(fileOperation.documentId!, {
+          include: {
+            model: Collection.scope("withDocumentStructure"),
+            as: "collection",
+          },
+          rejectOnEmpty: true,
+          transaction,
+        })
       );
+
+      const [documentStructure] =
+        (await document.collection?.structureFor(user, {
+          documentId: document.id,
+        })) ?? [];
 
       if (!documentStructure) {
         throw new Error("Document not found in collection tree");
       }
 
-      return this.exportDocument(document, documentStructure.children ?? []);
+      return this.exportDocument(
+        document,
+        documentStructure.children ?? [],
+        fileOperation.options?.includeAttachments ?? true
+      );
     }
 
     // ensure attachment size is within limits
-    if (!fileOperation.collectionId) {
+    if (
+      !fileOperation.collectionId &&
+      fileOperation.options?.includeAttachments &&
+      env.MAXIMUM_EXPORT_SIZE
+    ) {
       const totalAttachmentsSize = await Attachment.getTotalSizeForTeam(
         sequelizeReadOnly,
         user.teamId
       );
 
-      if (
-        fileOperation.options?.includeAttachments &&
-        env.MAXIMUM_EXPORT_SIZE &&
-        totalAttachmentsSize > env.MAXIMUM_EXPORT_SIZE
-      ) {
+      if (totalAttachmentsSize > env.MAXIMUM_EXPORT_SIZE) {
         throw ValidationError(
           `${bytesToHumanReadable(
             totalAttachmentsSize
@@ -176,30 +169,39 @@ export default abstract class ExportTask extends BaseTask<Props> {
 
     if (fileOperation.collectionId) {
       where.id = fileOperation.collectionId;
+      // Only the owner can export a personal collection.
+      where.ownerId = { [Op.or]: [{ [Op.is]: null }, { [Op.eq]: user.id }] };
     } else {
       where.archivedAt = {
         [Op.eq]: null,
       };
+      // A workspace export never includes personal collections.
+      where.ownerId = { [Op.is]: null };
     }
 
-    const collections = await Collection.scope("withDocumentStructure").findAll(
-      {
+    const collections = await sequelizeReadOnly.transaction((transaction) =>
+      Collection.unsafeFindAll({
+        scope: "withDocumentStructure",
         where,
-      }
+        transaction,
+      })
     );
 
-    return this.exportCollections(collections, fileOperation);
+    return this.exportCollections(collections, fileOperation, user);
   }
 
   /**
    * Transform the data in all of the passed collections into a single Buffer.
    *
    * @param collections The collections to export
+   * @param fileOperation The file operation of the export
+   * @param user The user that requested the export
    * @returns A promise that resolves to a temporary file path
    */
   protected abstract exportCollections(
     collections: Collection[],
-    fileOperation: FileOperation
+    fileOperation: FileOperation,
+    user: User
   ): Promise<string>;
 
   /**
@@ -207,13 +209,44 @@ export default abstract class ExportTask extends BaseTask<Props> {
    *
    * @param document The document to export
    * @param documentStructure Structure of document's children
-   * @param fileOperation File operation associated with the export
+   * @param includeAttachments Whether to include attachments in the export
    * @returns A promise that resolves to a temporary file path
    */
   protected abstract exportDocument(
     document: Document,
-    documentStructure: NavigationNode[]
+    documentStructure: NavigationNode[],
+    includeAttachments: boolean
   ): Promise<string>;
+
+  /**
+   * Notify the user that requested the export, in the app and by email. A
+   * failure is logged and does not change the result of the export.
+   *
+   * @param fileOperation The FileOperation that finished.
+   * @param user The user that requested the export.
+   */
+  private async createNotification(fileOperation: FileOperation, user: User) {
+    if (!user.subscribedToEventType(NotificationEventType.ExportCompleted)) {
+      return;
+    }
+
+    try {
+      await Notification.create({
+        event: NotificationEventType.ExportCompleted,
+        userId: user.id,
+        actorId: user.id,
+        teamId: user.teamId,
+        fileOperationId: fileOperation.id,
+        // The source lets the notification be revoked if access is lost.
+        documentId: fileOperation.documentId ?? undefined,
+        collectionId: fileOperation.collectionId ?? undefined,
+      });
+    } catch (error) {
+      Logger.error("Failed to create export notification", toError(error), {
+        fileOperationId: fileOperation.id,
+      });
+    }
+  }
 
   /**
    * Update the state of the underlying FileOperation in the database and send
@@ -223,7 +256,7 @@ export default abstract class ExportTask extends BaseTask<Props> {
    */
   private async updateFileOperation(
     fileOperation: FileOperation,
-    options: Partial<FileOperation> & { error?: Error }
+    options: Omit<Partial<FileOperation>, "error"> & { error?: Error }
   ) {
     await fileOperation.update(
       {

@@ -1,37 +1,42 @@
 import { observer } from "mobx-react";
 import {
   ArrowIcon,
-  CloseIcon,
+  BackIcon,
   DocumentIcon,
   OpenIcon,
-  ReturnIcon,
+  UnlinkIcon,
 } from "outline-icons";
 import type { Mark } from "prosemirror-model";
 import type { EditorView } from "prosemirror-view";
 import * as React from "react";
 import { useEffect, useRef, useState } from "react";
+import { useTranslation } from "react-i18next";
 import styled from "styled-components";
 import Icon from "@shared/components/Icon";
 import { hideScrollbars, s } from "@shared/styles";
 import { isInternalUrl, sanitizeUrl } from "@shared/utils/urls";
+import { Inner } from "~/components/Button";
+import ButtonSmall from "~/components/ButtonSmall";
 import DocumentBreadcrumb from "~/components/DocumentBreadcrumb";
 import Flex from "~/components/Flex";
 import { ResizingHeightContainer } from "~/components/ResizingHeightContainer";
 import Scrollable from "~/components/Scrollable";
-import type { Dictionary } from "~/hooks/useDictionary";
+import useDebouncedValue from "~/hooks/useDebouncedValue";
 import useRequest from "~/hooks/useRequest";
 import useStores from "~/hooks/useStores";
-import { client } from "~/utils/ApiClient";
 import Input from "./Input";
 import SuggestionsMenuItem from "./SuggestionsMenuItem";
 import ToolbarButton from "./ToolbarButton";
+import ToolbarSeparator from "./ToolbarSeparator";
 import Tooltip from "./Tooltip";
 import useOnClickOutside from "~/hooks/useOnClickOutside";
 import { useEditor } from "./EditorContext";
 
+/** The time in milliseconds the query must stay the same before it is sent. */
+const RequestDelay = 100;
+
 type Props = {
   mark?: Mark;
-  dictionary: Dictionary;
   view: EditorView;
   autoFocus?: boolean;
   onLinkAdd: () => void;
@@ -44,7 +49,6 @@ type Props = {
 
 const LinkEditor: React.FC<Props> = ({
   mark,
-  dictionary,
   view,
   autoFocus,
   onLinkAdd,
@@ -54,6 +58,7 @@ const LinkEditor: React.FC<Props> = ({
   onClickOutside,
   onClickBack,
 }) => {
+  const { t } = useTranslation();
   const getHref = () => sanitizeUrl(mark?.attrs.href) ?? "";
   const initialValue = getHref();
   const { commands } = useEditor();
@@ -68,18 +73,39 @@ const LinkEditor: React.FC<Props> = ({
     ? documents.findByQuery(trimmedQuery, { maxResults: 25 })
     : [];
 
+  // Results from the store show at once, the server is only asked for more
+  // when the user stops typing.
+  const requestQuery = useDebouncedValue(trimmedQuery, RequestDelay);
+
   const { request } = useRequest(
-    React.useCallback(async () => {
-      const res = await client.post("/suggestions.mention", { query });
-      res.data.documents.map(documents.add);
-    }, [documents, query])
+    React.useCallback(
+      () =>
+        documents.searchTitles({
+          query: requestQuery,
+          limit: 25,
+          filters: [
+            { field: "archivedAt", operator: "isNull" },
+            { field: "publishedAt", operator: "isNotNull" },
+          ],
+        }),
+      [documents, requestQuery]
+    )
   );
 
   useEffect(() => {
-    if (trimmedQuery) {
+    if (requestQuery) {
       void request();
     }
-  }, [trimmedQuery, request]);
+  }, [requestQuery, request]);
+
+  // Focus imperatively rather than with the autoFocus attribute, which only
+  // applies on mount – the editor can already be open when focus is requested.
+  useEffect(() => {
+    if (autoFocus) {
+      inputRef.current?.focus();
+      inputRef.current?.select();
+    }
+  }, [autoFocus]);
 
   useOnClickOutside(wrapperRef, (ev) => {
     // If the link is totally empty or only spaces then remove the mark
@@ -102,7 +128,7 @@ const LinkEditor: React.FC<Props> = ({
 
   const openLink = React.useCallback(() => {
     commands["openLink"]();
-  }, []);
+  }, [commands]);
 
   const removeLink = React.useCallback(() => {
     commands["removeLink"]();
@@ -125,6 +151,16 @@ const LinkEditor: React.FC<Props> = ({
     onLinkAdd();
   };
 
+  const applyLink = () => {
+    if (!trimmedQuery) {
+      removeLink();
+    } else if (!mark) {
+      addLink(trimmedQuery);
+    } else {
+      updateLink(trimmedQuery);
+    }
+  };
+
   const handleKeyDown = (event: React.KeyboardEvent) => {
     switch (event.key) {
       case "ArrowDown": {
@@ -144,13 +180,13 @@ const LinkEditor: React.FC<Props> = ({
 
         if (selectedIndex >= 0 && results[selectedIndex]) {
           const selectedDoc = results[selectedIndex];
-          !mark ? addLink(selectedDoc.url) : updateLink(selectedDoc.url);
-        } else if (!trimmedQuery) {
-          removeLink();
-        } else if (!mark) {
-          addLink(trimmedQuery);
+          if (!mark) {
+            addLink(selectedDoc.path);
+          } else {
+            updateLink(selectedDoc.path);
+          }
         } else {
-          updateLink(trimmedQuery);
+          applyLink();
         }
 
         return;
@@ -168,8 +204,11 @@ const LinkEditor: React.FC<Props> = ({
     }
   };
 
-  const handleSearch = async (event: React.ChangeEvent<HTMLInputElement>) => {
+  const handleSearch = (event: React.ChangeEvent<HTMLInputElement>) => {
     const newValue = event.target.value;
+    if (newValue === query) {
+      return;
+    }
     setQuery(newValue);
     setSelectedIndex(-1);
   };
@@ -179,39 +218,40 @@ const LinkEditor: React.FC<Props> = ({
   const isInternal = isInternalUrl(query);
   const actions = [
     {
-      tooltip: isInternal ? dictionary.goToLink : dictionary.openLink,
-      icon: isInternal ? <ArrowIcon /> : <OpenIcon />,
-      visible: true,
-      disabled: !query,
-      handler: openLink,
-    },
-    {
-      tooltip: dictionary.removeLink,
-      icon: <CloseIcon />,
+      tooltip: t("Remove link"),
+      icon: <UnlinkIcon />,
       visible: view.editable,
       disabled: false,
       handler: removeLink,
     },
     {
-      tooltip: dictionary.formattingControls,
-      icon: <ReturnIcon />,
-      visible: view.editable,
-      disabled: false,
-      handler: onClickBack,
+      tooltip: isInternal ? t("Go to link") : t("Open link"),
+      icon: isInternal ? <ArrowIcon /> : <OpenIcon />,
+      visible: true,
+      disabled: !query,
+      handler: openLink,
     },
   ];
+  const isChanged =
+    view.editable && !!trimmedQuery && trimmedQuery !== initialValue;
 
   return (
     <div ref={wrapperRef}>
       <InputWrapper>
+        {view.editable && (
+          <Tooltip content={t("Formatting controls")}>
+            <ToolbarButton onClick={onClickBack}>
+              <BackIcon />
+            </ToolbarButton>
+          </Tooltip>
+        )}
         <Input
           ref={inputRef}
           value={query}
-          placeholder={dictionary.searchOrPasteLink}
+          placeholder={`${t("Search or paste a link")}…`}
           onKeyDown={handleKeyDown}
           onChange={handleSearch}
           onFocus={handleSearch}
-          autoFocus={autoFocus}
           readOnly={!view.editable}
         />
         {actions.map((action, index) => {
@@ -230,6 +270,12 @@ const LinkEditor: React.FC<Props> = ({
             </Tooltip>
           );
         })}
+        {isChanged && (
+          <>
+            <ToolbarSeparator />
+            <ApplyButton onClick={applyLink}>{t("Apply")}</ApplyButton>
+          </>
+        )}
       </InputWrapper>
       <SearchResults $hasResults={hasResults}>
         <ResizingHeightContainer>
@@ -238,18 +284,17 @@ const LinkEditor: React.FC<Props> = ({
               {results.map((doc, index) => (
                 <SuggestionsMenuItem
                   onClick={() => {
-                    !mark ? addLink(doc.path) : updateLink(doc.path);
+                    if (!mark) {
+                      addLink(doc.path);
+                    } else {
+                      updateLink(doc.path);
+                    }
                   }}
                   onPointerMove={() => setSelectedIndex(index)}
                   selected={index === selectedIndex}
                   key={doc.id}
                   subtitle={
-                    <DocumentBreadcrumb
-                      document={doc}
-                      onlyText
-                      reverse
-                      maxDepth={2}
-                    />
+                    <DocumentBreadcrumb document={doc} onlyText maxDepth={2} />
                   }
                   title={doc.title}
                   icon={
@@ -272,6 +317,16 @@ const LinkEditor: React.FC<Props> = ({
     </div>
   );
 };
+
+// Match the toolbar button height so the toolbar does not grow.
+const ApplyButton = styled(ButtonSmall)`
+  height: 24px;
+
+  ${Inner} {
+    line-height: 24px;
+    min-height: 24px;
+  }
+`;
 
 const InputWrapper = styled(Flex)`
   pointer-events: all;
