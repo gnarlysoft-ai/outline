@@ -2,6 +2,22 @@ export const AttachmentValidation = {
   /** The limited allowable mime-types for user and team avatars */
   avatarContentTypes: ["image/jpg", "image/jpeg", "image/png"],
 
+  /**
+   * The mime-types and file extensions offered by the avatar file picker. HEIC
+   * and HEIF images are converted to a type in `avatarContentTypes` by the
+   * client before they are uploaded. Extensions are included because some
+   * platforms report an empty mime-type for these files.
+   */
+  avatarInputContentTypes: [
+    "image/jpg",
+    "image/jpeg",
+    "image/png",
+    "image/heic",
+    "image/heif",
+    ".heic",
+    ".heif",
+  ],
+
   /** The most widely supported mime-types across modern browsers */
   emojiContentTypes: [
     "image/png",
@@ -45,11 +61,22 @@ export const CollectionValidation = {
 
   /** The maximum length of the collection name */
   maxNameLength: 100,
+
+  /** The maximum number of owners of a collection */
+  maxOwners: 5,
 };
 
 export const CommentValidation = {
   /** The maximum length of a comment */
-  maxLength: 1000,
+  maxLength: 10_000,
+
+  /** The maximum number of images in a comment */
+  maxImages: 10,
+};
+
+export const DeprecationValidation = {
+  /** The maximum length of an archive or deletion reason. */
+  maxReasonLength: 2000,
 };
 
 export const DocumentValidation = {
@@ -64,9 +91,20 @@ export const DocumentValidation = {
 
   /** The maximum recommended size of the document content */
   maxRecommendedLength: 250000,
+
+  /** The maximum length of the document text content */
+  maxLength: 1500 * 1024,
+
+  /** The maximum number of owners of a document */
+  maxOwners: 5,
+
+  /** The maximum length of a search query */
+  maxSearchQueryLength: 1000,
 };
 
 export const GroupValidation = {
+  /** The maximum length of the group name */
+  maxNameLength: 255,
   /** The maximum length of the group description */
   maxDescriptionLength: 2000,
 };
@@ -74,6 +112,9 @@ export const GroupValidation = {
 export const ImportValidation = {
   /** The maximum length of the import name */
   maxNameLength: 100,
+
+  /** The maximum number of entries in an imported zip archive */
+  maxZipEntries: 250_000,
 };
 
 export const OAuthClientValidation = {
@@ -81,22 +122,39 @@ export const OAuthClientValidation = {
   maxNameLength: 100,
 
   /** The maximum length of the OAuth client description */
-  maxDescriptionLength: 1000,
+  maxDescriptionLength: 255,
 
   /** The maximum length of the OAuth client developer name */
   maxDeveloperNameLength: 100,
 
   /** The maximum length of the OAuth client developer URL */
-  maxDeveloperUrlLength: 1000,
+  maxDeveloperUrlLength: 1024,
 
   /** The maximum length of the OAuth client avatar URL */
-  maxAvatarUrlLength: 1000,
+  maxAvatarUrlLength: 1024,
 
   /** The maximum length of an OAuth client redirect URI */
-  maxRedirectUriLength: 1000,
+  maxRedirectUriLength: 1024,
+
+  /** The maximum length of an OAuth client ID, which can be a metadata document URL */
+  maxClientIdLength: 1024,
+
+  /** The prefix of client IDs that are the URL of a client ID metadata document */
+  metadataDocumentClientIdPrefix: "https://",
+
+  /** The maximum number of redirect URIs for an OAuth client */
+  maxRedirectUris: 20,
 
   /** The allowed OAuth client types */
   clientTypes: ["confidential", "public"] as const,
+};
+
+export const ShareValidation = {
+  /** The maximum length of the share title */
+  maxTitleLength: 255,
+
+  /** The maximum length of the share iconUrl */
+  maxIconUrlLength: 4096,
 };
 
 export const RevisionValidation = {
@@ -115,6 +173,12 @@ export const PinValidation = {
 };
 
 export const TeamValidation = {
+  /** The choices for the default share link expiry in days, 0 for no expiry. */
+  defaultShareExpiryDays: [0, 7, 30, 60, 90],
+
+  /** The choices for the session length in days. */
+  sessionLengthDays: [7, 14, 30, 90, 180, 365],
+
   /** The maximum number of domains per team on cloud hosted */
   maxDomains: 10,
 
@@ -133,8 +197,14 @@ export const TeamValidation = {
   /** The maximum length of the team subdomain for self-hosted */
   maxSubdomainSelfHostedLength: 255,
 
+  /** The maximum length of a team domain */
+  maxDomainLength: 255,
+
   /** The maximum length of MCP workspace guidance */
-  maxGuidanceMCPLength: 2000,
+  maxGuidanceMCPLength: 10000,
+
+  /** The recommended length of MCP workspace guidance, beyond which a warning is shown */
+  warnGuidanceMCPLength: 2000,
 };
 
 export const UserValidation = {
@@ -151,6 +221,21 @@ export const UserValidation = {
 export const WebhookSubscriptionValidation = {
   /** The maximum number of webhooks per team */
   maxSubscriptions: 10,
+  /** The maximum length of the webhook name */
+  maxNameLength: 255,
+  /** The maximum length of the webhook url */
+  maxUrlLength: 1024,
+};
+
+export const FilterValidation = {
+  /** The maximum nesting depth of a filter expression */
+  maxDepth: 5,
+
+  /** The maximum number of values in an `in` / `notIn` array */
+  maxInValues: 100,
+
+  /** The maximum number of conditions and groups a filter may contain */
+  maxNodes: 50,
 };
 
 export const EmojiValidation = {

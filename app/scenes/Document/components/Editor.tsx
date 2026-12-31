@@ -1,21 +1,27 @@
 import { observer } from "mobx-react";
 import * as React from "react";
 import { useTranslation } from "react-i18next";
-import { mergeRefs } from "react-merge-refs";
-import { useRouteMatch } from "react-router-dom";
+import { useMergeRefs } from "react-merge-refs";
+import { useLocation, useRouteMatch } from "react-router-dom";
 import styled from "styled-components";
 import Text from "@shared/components/Text";
+import type { CommentAnchor } from "@shared/editor/commands/comment";
 import { richExtensions, withComments } from "@shared/editor/nodes";
-import { TeamPreference } from "@shared/types";
-import { colorPalette } from "@shared/utils/collections";
+import { getLangFor } from "@shared/utils/language";
+import { DocumentPreference } from "@shared/types";
+import { colorPalette } from "@shared/constants";
 import Comment from "~/models/Comment";
-import type Document from "~/models/Document";
+import Document from "~/models/Document";
 import type Template from "~/models/Template";
 import type { RefHandle } from "~/components/ContentEditable";
 import { useDocumentContext } from "~/components/DocumentContext";
 import type { Props as EditorProps } from "~/components/Editor";
 import Editor from "~/components/Editor";
+import { useSplitView } from "~/components/SplitView/context";
+import type { Editor as SharedEditor } from "~/editor";
 import Flex from "~/components/Flex";
+import { headerMetaStyles } from "~/components/HeaderMeta";
+import PlaceholderDocument from "~/components/PlaceholderDocument";
 import Time from "~/components/Time";
 import { withUIExtensions } from "~/editor/extensions";
 import useCurrentTeam from "~/hooks/useCurrentTeam";
@@ -34,11 +40,14 @@ import { decodeURIComponentSafe } from "~/utils/urls";
 import MultiplayerEditor from "./AsyncMultiplayerEditor";
 import DocumentMeta from "./DocumentMeta";
 import DocumentTitle from "./DocumentTitle";
-import first from "lodash/first";
-import { getLangFor } from "~/utils/language";
+import { first } from "es-toolkit/compat";
 import useShare from "@shared/hooks/useShare";
+import CodeWordBreak from "@shared/editor/extensions/CodeWordBreak";
 
-const extensions = withUIExtensions(withComments(richExtensions));
+const extensions = [
+  CodeWordBreak,
+  ...withUIExtensions(withComments(richExtensions)),
+];
 
 type Props = Omit<EditorProps, "editorStyle"> & {
   onChangeTitle: (title: string) => void;
@@ -53,24 +62,28 @@ type Props = Omit<EditorProps, "editorStyle"> & {
     publish?: boolean;
   }) => void;
   children?: React.ReactNode;
+  ref?: React.Ref<SharedEditor>;
 };
 
 /**
  * The main document editor includes an editable title with metadata below it,
  * and support for commenting.
  */
-function DocumentEditor(props: Props, ref: React.RefObject<any>) {
+function DocumentEditor(props: Props) {
+  const editorRef = React.useRef<SharedEditor>(null);
   const titleRef = React.useRef<RefHandle>(null);
   const { t } = useTranslation();
   const match = useRouteMatch();
+  const location = useLocation();
   const { setFocusedCommentId } = useDocumentContext();
   const focusedComment = useFocusedComment();
   const { ui, comments } = useStores();
+  const { pane } = useSplitView();
   const user = useCurrentUser({ rejectOnEmpty: false });
   const team = useCurrentTeam({ rejectOnEmpty: false });
   const sidebarContext = useLocationSidebarContext();
   const params = useQuery();
-  const { shareId } = useShare();
+  const { shareId, showLastUpdated } = useShare();
   const {
     document,
     onChangeTitle,
@@ -79,18 +92,19 @@ function DocumentEditor(props: Props, ref: React.RefObject<any>) {
     readOnly,
     children,
     multiplayer,
+    ref,
     ...rest
   } = props;
   const can = usePolicy(document);
-  const commentingEnabled = !!team?.getPreference(TeamPreference.Commenting);
+  const commentingEnabled = !!team?.commentingEnabled;
 
   const iconColor = document.color ?? (first(colorPalette) as string);
   const childRef = React.useRef<HTMLDivElement>(null);
   const focusAtStart = React.useCallback(() => {
-    if (ref.current) {
-      ref.current.focusAtStart();
+    if (editorRef.current) {
+      editorRef.current.focusAtStart();
     }
-  }, [ref]);
+  }, []);
 
   React.useEffect(() => {
     if (focusedComment && focusedComment.documentId === document.id) {
@@ -101,9 +115,9 @@ function DocumentEditor(props: Props, ref: React.RefObject<any>) {
       ) {
         setFocusedCommentId(focusedComment.id);
       }
-      ui.set({ rightSidebar: "comments" });
+      ui.setRightSidebar("comments", pane);
     }
-  }, [focusedComment, ui, document.id, params]);
+  }, [focusedComment, ui, pane, document.id, params, setFocusedCommentId]);
 
   // Save document when blurring title, but delay so that if clicking on a
   // button this is allowed to execute first.
@@ -113,21 +127,25 @@ function DocumentEditor(props: Props, ref: React.RefObject<any>) {
 
   const handleGoToNextInput = React.useCallback(
     (insertParagraph: boolean) => {
-      if (insertParagraph && ref.current) {
-        const { view } = ref.current;
+      if (insertParagraph && editorRef.current) {
+        const { view } = editorRef.current;
         const { dispatch, state } = view;
         dispatch(state.tr.insert(0, state.schema.nodes.paragraph.create()));
       }
 
       focusAtStart();
     },
-    [focusAtStart, ref]
+    [focusAtStart]
   );
 
   // Create a Comment model in local store when a comment mark is created, this
   // acts as a local draft before submission.
   const handleDraftComment = React.useCallback(
-    (commentId: string, createdById: string) => {
+    (
+      commentId: string,
+      createdById: string,
+      options?: { focus: boolean; anchor?: CommentAnchor }
+    ) => {
       if (comments.get(commentId) || createdById !== user?.id) {
         return;
       }
@@ -142,10 +160,24 @@ function DocumentEditor(props: Props, ref: React.RefObject<any>) {
         comments
       );
       comment.id = commentId;
+      comment.pendingAnchor = options?.anchor;
       comments.add(comment);
-      setFocusedCommentId(commentId);
+
+      if (options?.focus) {
+        setFocusedCommentId(commentId);
+      }
     },
-    [comments, user?.id, props.id]
+    [comments, user?.id, props.id, setFocusedCommentId]
+  );
+
+  // Focus a comment and open the sidebar when its mark or gutter marker is
+  // clicked.
+  const handleClickCommentMark = React.useCallback(
+    (commentId: string) => {
+      setFocusedCommentId(commentId);
+      ui.setRightSidebar("comments", pane);
+    },
+    [setFocusedCommentId, ui, pane]
   );
 
   // Soft delete the Comment model when associated mark is totally removed.
@@ -165,6 +197,7 @@ function DocumentEditor(props: Props, ref: React.RefObject<any>) {
     updateState: updateDocState,
   } = useDocumentContext();
   const handleRefChanged = React.useCallback(setEditor, [setEditor]);
+  const mergedRef = useMergeRefs([ref, editorRef, handleRefChanged]);
   const EditorComponent = multiplayer ? MultiplayerEditor : Editor;
 
   const childOffsetHeight = childRef.current?.offsetHeight || 0;
@@ -196,9 +229,7 @@ function DocumentEditor(props: Props, ref: React.RefObject<any>) {
         readOnly={readOnly}
         documentId={document.id}
         title={
-          !document.title && readOnly
-            ? document.titleWithDefault
-            : document.title
+          !document.title && readOnly ? document.displayTitle : document.title
         }
         icon={document.icon}
         color={iconColor}
@@ -209,7 +240,7 @@ function DocumentEditor(props: Props, ref: React.RefObject<any>) {
         placeholder={t("Untitled")}
       />
       {shareId ? (
-        document.updatedAt ? (
+        showLastUpdated && document.updatedAt ? (
           <SharedMeta type="tertiary">
             {t("Last updated")} <Time dateTime={document.updatedAt} addSuffix />
           </SharedMeta>
@@ -217,58 +248,65 @@ function DocumentEditor(props: Props, ref: React.RefObject<any>) {
       ) : !rest.template ? (
         <DocumentMeta
           document={document as Document}
-          to={
-            shareId
-              ? undefined
-              : {
-                  pathname:
-                    match.path === matchDocumentHistory
-                      ? documentPath(document as Document)
-                      : documentHistoryPath(document as Document),
-                  state: { sidebarContext },
-                }
-          }
+          to={{
+            pathname:
+              match.path === matchDocumentHistory
+                ? documentPath(document as Document)
+                : documentHistoryPath(document as Document),
+            state: { sidebarContext },
+          }}
           rtl={direction === "rtl"}
         />
       ) : null}
-      <EditorComponent
-        ref={mergeRefs([ref, handleRefChanged])}
-        lang={getLangFor(document.language)}
-        autoFocus={!!document.title && !props.defaultValue}
-        placeholder={t("Type '/' to insert, or start writing…")}
-        scrollTo={decodeURIComponentSafe(window.location.hash)}
-        readOnly={readOnly}
-        userId={user?.id}
-        focusedCommentId={focusedComment?.id}
-        onClickCommentMark={
-          commentingEnabled && can.comment ? setFocusedCommentId : undefined
-        }
-        onCreateCommentMark={
-          commentingEnabled && can.comment ? handleDraftComment : undefined
-        }
-        onDeleteCommentMark={
-          commentingEnabled && can.comment ? handleRemoveComment : undefined
-        }
-        onOpenCommentsSidebar={
-          commentingEnabled
-            ? () => ui.set({ rightSidebar: "comments" })
-            : undefined
-        }
-        onInit={handleInit}
-        onDestroy={handleDestroy}
-        onChange={updateDocState}
-        extensions={extensions}
-        editorStyle={editorStyle}
-        {...rest}
-      />
+      {/* The editor core loads lazily and can suspend after the title and
+          meta above have mounted. A nested boundary prevents that suspension
+          from hiding mounted content, which would detach refs mid-commit. */}
+      <React.Suspense fallback={<PlaceholderDocument />}>
+        <EditorComponent
+          ref={mergedRef}
+          lang={getLangFor(document.language)}
+          placeholder={t("Type '/' to insert, or start writing…")}
+          scrollTo={decodeURIComponentSafe(location.hash)}
+          readOnly={readOnly}
+          userId={user?.id}
+          focusedCommentId={focusedComment?.id}
+          onClickCommentMark={
+            commentingEnabled && can.comment
+              ? handleClickCommentMark
+              : undefined
+          }
+          onCreateCommentMark={
+            commentingEnabled && can.comment ? handleDraftComment : undefined
+          }
+          onDeleteCommentMark={
+            commentingEnabled && can.comment ? handleRemoveComment : undefined
+          }
+          onOpenCommentsSidebar={
+            commentingEnabled
+              ? () => ui.setRightSidebar("comments", pane)
+              : undefined
+          }
+          onInit={handleInit}
+          onDestroy={handleDestroy}
+          onChange={updateDocState}
+          headingPrefix={
+            document instanceof Document
+              ? document.getPreference(DocumentPreference.HeadingPrefix)
+              : undefined
+          }
+          extensions={extensions}
+          editorStyle={editorStyle}
+          {...rest}
+          canComment={commentingEnabled && can.comment}
+        />
+      </React.Suspense>
       <div ref={childRef}>{children}</div>
     </Flex>
   );
 }
 
 const SharedMeta = styled(Text)`
-  margin: -12px 0 2em 0;
-  font-size: 14px;
+  ${headerMetaStyles}
 `;
 
-export default observer(React.forwardRef(DocumentEditor));
+export default observer(DocumentEditor);

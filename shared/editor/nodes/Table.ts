@@ -3,29 +3,31 @@ import { InputRule } from "prosemirror-inputrules";
 import type { NodeSpec, Node as ProsemirrorNode } from "prosemirror-model";
 import { TextSelection } from "prosemirror-state";
 import {
-  addColumnAfter,
-  addRowAfter,
   columnResizing,
-  deleteColumn,
-  deleteRow,
   deleteTable,
   goToNextCell,
-  moveTableColumn,
   moveTableRow,
   tableEditing,
   toggleHeader,
 } from "prosemirror-tables";
 import {
   addRowBefore,
+  addRowAfter,
   addColumnBefore,
+  addColumnAfter,
   addRowAndMoveSelection,
   setColumnAttr,
+  setRowAttr,
   createTable,
   exportTable,
   distributeColumns,
   sortTable,
   setTableAttr,
+  moveColumn,
+  openTableFilter,
   deleteColSelection,
+  deleteColumns,
+  deleteRows,
   deleteRowSelection,
   deleteCellSelection,
   moveOutOfTable,
@@ -42,15 +44,17 @@ import {
 } from "../commands/table";
 import type { MarkdownSerializerState } from "../lib/markdown/serializer";
 import { FixTablesPlugin } from "../plugins/FixTablesPlugin";
+import { TableColumnResizePlugin } from "../plugins/TableColumnResizePlugin";
 import { TableLayoutPlugin } from "../plugins/TableLayoutPlugin";
 import tablesRule from "../rules/tables";
 import { EditorStyleHelper } from "../styles/EditorStyleHelper";
-import type { TableLayout } from "../types";
+import type { TableFilter, TableLayout } from "../types";
 import Node from "./Node";
 import { TableView } from "./TableView";
 
 export type TableAttrs = {
   layout: TableLayout | null;
+  filters: TableFilter[] | null;
 };
 
 export default class Table extends Node {
@@ -67,6 +71,11 @@ export default class Table extends Node {
       parseDOM: [{ tag: "table" }],
       attrs: {
         layout: {
+          default: null,
+        },
+        // Filters that hide rows for everyone, readers can change them for
+        // themselves without changing the document.
+        filters: {
           default: null,
         },
       },
@@ -89,16 +98,18 @@ export default class Table extends Node {
     return {
       createTable,
       setColumnAttr,
+      setRowAttr,
       setTableAttr,
       sortTable,
       addColumnBefore,
-      addColumnAfter: () => addColumnAfter,
-      deleteColumn: () => deleteColumn,
+      addColumnAfter,
+      deleteColumn: () => deleteColumns(),
       addRowBefore,
-      addRowAfter: () => addRowAfter,
+      addRowAfter,
       moveTableRow,
-      moveTableColumn,
-      deleteRow: () => deleteRow,
+      moveTableColumn: moveColumn,
+      openTableFilter,
+      deleteRow: () => deleteRows(),
       deleteTable: () => deleteTable,
       exportTable,
       distributeColumns,
@@ -163,8 +174,10 @@ export default class Table extends Node {
       // Note: Important to register columnResizing before tableEditing
       columnResizing({
         View: TableView,
+        defaultCellMinWidth: 25,
       }),
       tableEditing(),
+      new TableColumnResizePlugin(),
       new FixTablesPlugin(),
       new TableLayoutPlugin(),
     ];

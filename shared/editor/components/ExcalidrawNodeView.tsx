@@ -1,11 +1,17 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { EditIcon } from "outline-icons";
 import styled, { useTheme } from "styled-components";
 import { s } from "../../styles";
 import type { ComponentProps } from "../types";
 import { EditorStyleHelper } from "../styles/EditorStyleHelper";
 import useDragResize from "./hooks/useDragResize";
-import { ResizeLeft, ResizeRight } from "./ResizeHandle";
+import { ResizeHandles, ResizeLeft, ResizeRight } from "./ResizeHandle";
 
 type Props = ComponentProps & {
   /** Callback to open the fullscreen Excalidraw editor. */
@@ -28,33 +34,22 @@ export default function ExcalidrawNodeView(props: Props) {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState(false);
 
-  const { width, height, setSize, handlePointerDown, dragging } = useDragResize(
-    {
-      width: node.attrs.width,
-      height: node.attrs.height,
-      naturalWidth: 600,
-      naturalHeight: 400,
-      gridSnap: 5,
-      onChangeSize,
-      ref: containerRef,
-    }
-  );
-
-  useEffect(() => {
-    if (node.attrs.width && node.attrs.width !== width) {
-      setSize({
-        width: node.attrs.width,
-        height: node.attrs.height,
-      });
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [node.attrs.width]);
+  const { width, height, handlePointerDown, dragging } = useDragResize({
+    width: node.attrs.width,
+    height: node.attrs.height,
+    naturalWidth: 600,
+    naturalHeight: 400,
+    onChangeSize,
+    ref: containerRef,
+  });
 
   const hasData = useMemo(() => {
     try {
       const parsed = JSON.parse(data || "{}");
       return (
-        parsed.elements && Array.isArray(parsed.elements) && parsed.elements.length > 0
+        parsed.elements &&
+        Array.isArray(parsed.elements) &&
+        parsed.elements.length > 0
       );
     } catch {
       return false;
@@ -122,19 +117,25 @@ export default function ExcalidrawNodeView(props: Props) {
       <Placeholder
         contentEditable={false}
         onClick={isEditable ? onEdit : undefined}
-        onKeyDown={isEditable ? (e) => {
-          if (e.key === "Enter" || e.key === " ") {
-            e.preventDefault();
-            onEdit();
-          }
-        } : undefined}
+        onKeyDown={
+          isEditable
+            ? (e) => {
+                if (e.key === "Enter" || e.key === " ") {
+                  e.preventDefault();
+                  onEdit();
+                }
+              }
+            : undefined
+        }
         role={isEditable ? "button" : undefined}
         tabIndex={isEditable ? 0 : undefined}
         $isEditable={isEditable}
         className={isSelected ? "ProseMirror-selectednode" : undefined}
       >
         <PlaceholderText>
-          {isEditable ? "Click to create an Excalidraw diagram" : "Empty Excalidraw diagram"}
+          {isEditable
+            ? "Click to create an Excalidraw diagram"
+            : "Empty Excalidraw diagram"}
         </PlaceholderText>
       </Placeholder>
     );
@@ -161,7 +162,7 @@ export default function ExcalidrawNodeView(props: Props) {
           : "excalidraw-wrapper"
       }
       style={{ width: width ?? "auto" }}
-      $dragging={dragging}
+      $dragging={!!dragging}
       onDoubleClick={handleDoubleClick}
     >
       <SvgContainer
@@ -173,9 +174,7 @@ export default function ExcalidrawNodeView(props: Props) {
         }}
       >
         {loading && <LoadingPlaceholder>Loading...</LoadingPlaceholder>}
-        {svgContent && (
-          <div dangerouslySetInnerHTML={{ __html: svgContent }} />
-        )}
+        {svgContent && <div dangerouslySetInnerHTML={{ __html: svgContent }} />}
       </SvgContainer>
       {isEditable && (
         <EditButton
@@ -191,16 +190,11 @@ export default function ExcalidrawNodeView(props: Props) {
         </EditButton>
       )}
       {isEditable && !!onChangeSize && (
-        <>
-          <ResizeLeft
-            onPointerDown={handlePointerDown("left")}
-            $dragging={isSelected || dragging}
-          />
-          <ResizeRight
-            onPointerDown={handlePointerDown("right")}
-            $dragging={isSelected || dragging}
-          />
-        </>
+        <ResizeHandles
+          onPointerDown={handlePointerDown}
+          isVisible={isSelected || !!dragging}
+          isInset
+        />
       )}
     </ExcalidrawWrapper>
   );

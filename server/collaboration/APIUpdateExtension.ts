@@ -7,7 +7,8 @@ import type {
 } from "@hocuspocus/server";
 import type { Document as HocuspocusDocument } from "@hocuspocus/server";
 import * as Y from "yjs";
-import env from "@server/env";
+import { DocumentReset } from "@shared/collaboration/CloseEvents";
+import { parseDocumentName } from "@shared/collaboration/documentName";
 import Logger from "@server/logging/Logger";
 import { trace } from "@server/logging/tracing";
 import Document from "@server/models/Document";
@@ -51,22 +52,10 @@ export class APIUpdateExtension implements Extension {
     this.configured = true;
 
     try {
-      // Create a dedicated subscriber for API update notifications
-      this.subscriber = new RedisAdapter(
-        env.REDIS_COLLABORATION_URL || env.REDIS_URL,
-        {
-          connectionNameSuffix: "collab-api-updates",
-          maxRetriesPerRequest: null,
-        }
-      );
-
-      // Handle Redis connection errors
-      this.subscriber.on("error", (err) => {
-        Logger.error("Redis subscriber error in APIUpdateExtension", err);
-      });
+      this.subscriber = RedisAdapter.collaborationSubscriber;
 
       // Subscribe to the API update channel pattern
-      this.subscriber.psubscribe(`${CHANNEL_PREFIX}:*`, (err) => {
+      await this.subscriber.psubscribe(`${CHANNEL_PREFIX}:*`, (err) => {
         if (err) {
           Logger.error("Failed to subscribe to API update channel", err);
           return;
@@ -93,14 +82,13 @@ export class APIUpdateExtension implements Extension {
     documentName,
     document,
   }: afterLoadDocumentPayload): Promise<void> {
-    const [, documentId] = documentName.split(".");
-    this.documents.set(documentId, document);
+    this.documents.set(documentName, document);
   }
 
   async onDestroy(_data: onDestroyPayload): Promise<void> {
     if (this.subscriber) {
+      this.subscriber.off("pmessage", this.handleMessage);
       await this.subscriber.punsubscribe(`${CHANNEL_PREFIX}:*`);
-      await this.subscriber.quit();
       this.subscriber = null;
     }
     this.documents.clear();
@@ -114,8 +102,7 @@ export class APIUpdateExtension implements Extension {
     clientsCount,
   }: onDisconnectPayload): Promise<void> {
     if (clientsCount === 0) {
-      const [, documentId] = documentName.split(".");
-      this.documents.delete(documentId);
+      this.documents.delete(documentName);
     }
   }
 
@@ -129,9 +116,12 @@ export class APIUpdateExtension implements Extension {
   ): Promise<void> => {
     try {
       const documentId = channel.replace(`${CHANNEL_PREFIX}:`, "");
-      const document = this.documents.get(documentId);
+      const loaded = Array.from(this.documents.entries()).filter(
+        ([documentName]) =>
+          parseDocumentName(documentName)?.documentId === documentId
+      );
 
-      if (!document) {
+      if (!loaded.length) {
         // Document not loaded in this instance, ignore
         return;
       }
@@ -145,7 +135,7 @@ export class APIUpdateExtension implements Extension {
 
       // Fetch the latest state from the database
       const dbDocument = await Document.unscoped().findOne({
-        attributes: ["state", "content", "text"],
+        attributes: ["state", "stateGeneration"],
         where: { id: documentId },
       });
 
@@ -163,18 +153,32 @@ export class APIUpdateExtension implements Extension {
       const dbYdoc = new Y.Doc();
       Y.applyUpdate(dbYdoc, dbDocument.state);
 
-      // Calculate the diff between the current in-memory state and the database state
-      const currentStateVector = Y.encodeStateVector(document);
-      const update = Y.encodeStateAsUpdate(dbYdoc, currentStateVector);
+      for (const [documentName, document] of loaded) {
+        // A room of an earlier generation has state that must not merge into
+        // the current state, so its clients must connect again.
+        if (
+          parseDocumentName(documentName)?.stateGeneration !==
+          dbDocument.stateGeneration
+        ) {
+          document
+            .getConnections()
+            .forEach((connection) => connection.close(DocumentReset));
+          continue;
+        }
 
-      // Apply the update if there are changes
-      if (update.length > 0) {
-        Y.applyUpdate(document, update);
+        // Calculate the diff between the current in-memory state and the database state
+        const currentStateVector = Y.encodeStateVector(document);
+        const update = Y.encodeStateAsUpdate(dbYdoc, currentStateVector);
 
-        Logger.info("multiplayer", `Applied API update to document`, {
-          documentId,
-          updateSize: update.length,
-        });
+        // Apply the update if there are changes
+        if (update.length > 0) {
+          Y.applyUpdate(document, update);
+
+          Logger.info("multiplayer", `Applied API update to document`, {
+            documentId,
+            updateSize: update.length,
+          });
+        }
       }
 
       dbYdoc.destroy();
@@ -188,11 +192,11 @@ export class APIUpdateExtension implements Extension {
    * This should be called from the document update command.
    *
    * @param documentId - the id of the document that was updated.
-   * @param actorId - the id of the user who made the update.
+   * @param actorId - the id of the user who made the update, if known.
    */
   static async notifyUpdate(
     documentId: string,
-    actorId: string
+    actorId?: string
   ): Promise<void> {
     const channel = `${CHANNEL_PREFIX}:${documentId}`;
     const message = JSON.stringify({
@@ -200,7 +204,7 @@ export class APIUpdateExtension implements Extension {
       timestamp: Date.now(),
     });
 
-    await RedisAdapter.defaultClient.publish(channel, message);
+    await RedisAdapter.collaborationClient.publish(channel, message);
 
     Logger.debug("multiplayer", `Published API update notification`, {
       documentId,

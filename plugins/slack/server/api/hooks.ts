@@ -1,15 +1,13 @@
 import { t } from "i18next";
-import Router from "koa-router";
-import escapeRegExp from "lodash/escapeRegExp";
+import Router from "@koa/router";
+import { escapeRegExp } from "es-toolkit/compat";
 import queryString from "query-string";
+import { Op } from "sequelize";
 import { z } from "zod";
+import { toError } from "@shared/utils/error";
 import { IntegrationService, IntegrationType } from "@shared/types";
 import parseDocumentSlug from "@shared/utils/parseDocumentSlug";
-import {
-  AuthenticationError,
-  InvalidRequestError,
-  ValidationError,
-} from "@server/errors";
+import { AuthenticationError, ValidationError } from "@server/errors";
 import Logger from "@server/logging/Logger";
 import validate from "@server/middlewares/validate";
 import {
@@ -19,13 +17,13 @@ import {
   Team,
   SearchQuery,
   Integration,
-  IntegrationAuthentication,
   AuthenticationProvider,
   Comment,
 } from "@server/models";
+import { SearchQuerySource } from "@server/models/SearchQuery";
 import SearchProviderManager from "@server/utils/SearchProviderManager";
 import { can } from "@server/policies";
-import type { APIContext } from "@server/types";
+import type { Context } from "@server/types";
 import { safeEqual } from "@server/utils/crypto";
 import { opts } from "@server/utils/i18n";
 import env from "../env";
@@ -40,7 +38,7 @@ const router = new Router();
 router.post(
   "hooks.unfurl",
   validate(T.HooksUnfurlSchema),
-  async (ctx: APIContext<T.HooksUnfurlReq>) => {
+  async (ctx: Context<T.HooksUnfurlReq>) => {
     // See URL verification handshake documentation on this page:
     // https://api.slack.com/apis/connections/events-api
     if ("challenge" in ctx.input.body) {
@@ -61,23 +59,22 @@ router.post(
       return;
     }
 
-    const auth = await IntegrationAuthentication.findOne({
+    const integration = await Integration.scope("withAuthentication").findOne({
       where: {
         service: IntegrationService.Slack,
+        type: IntegrationType.Command,
         teamId: user.teamId,
       },
+      order: [["createdAt", "DESC"]],
     });
 
-    if (!auth) {
-      Logger.debug(
-        "plugins",
-        "No Slack integration authentication found for team",
-        {
-          teamId: user.teamId,
-        }
-      );
+    if (!integration) {
+      Logger.debug("plugins", "No Slack command integration found for team", {
+        teamId: user.teamId,
+      });
       return;
     }
+
     // get content for unfurled links
     const unfurls: Record<
       string,
@@ -101,7 +98,7 @@ router.post(
             }
 
             unfurls[link.url] = {
-              title: t(`Comment by {{ author }} on "{{ title }}"`, {
+              title: t("Comment by {{ author }} on “{{ title }}”", {
                 author: comment.createdBy.name,
                 title: doc.title,
                 ...opts(user),
@@ -120,7 +117,7 @@ router.post(
     }
 
     await Slack.post("chat.unfurl", {
-      token: auth.token,
+      token: integration.authentication.token,
       channel: event.channel,
       ts: event.message_ts,
       unfurls,
@@ -136,42 +133,60 @@ router.post(
 router.post(
   "hooks.interactive",
   validate(T.HooksInteractiveSchema),
-  async (ctx: APIContext<T.HooksInteractiveReq>) => {
+  async (ctx: Context<T.HooksInteractiveReq>) => {
     const { payload } = ctx.input.body;
-    let callback_id, token;
+    let parsed;
 
     try {
       // https://api.slack.com/interactivity/handling#payloads
       const data = JSON.parse(payload);
 
-      const parsed = z
+      parsed = z
         .object({
           type: z.string(),
           callback_id: z.string(),
           token: z.string(),
+          user: z.object({ id: z.string() }).optional(),
+          team: z.object({ id: z.string() }).optional(),
         })
         .parse(data);
-
-      callback_id = parsed.callback_id;
-      token = parsed.token;
     } catch (err) {
-      Logger.error("Failed to parse Slack interactive payload", err, {
+      Logger.error("Failed to parse Slack interactive payload", toError(err), {
         payload,
       });
       throw ValidationError("Invalid payload");
     }
 
-    verifySlackToken(token);
+    verifySlackToken(parsed.token);
 
-    // we find the document based on the users teamId to ensure access
-    const document =
-      await Document.scope("withCollection").findByPk(callback_id);
-
-    if (!document) {
-      throw InvalidRequestError("Invalid callback_id");
+    if (!parsed.user || !parsed.team) {
+      throw ValidationError("Payload must include user and team");
     }
 
-    const team = await Team.findByPk(document.teamId, { rejectOnEmpty: true });
+    const user = await findUserForRequest(parsed.team.id, parsed.user.id);
+    if (!user) {
+      ctx.body = {
+        response_type: "ephemeral",
+        replace_original: false,
+        blocks: presentUserNotLinkedBlocks(
+          await findTeamForRequest(parsed.team.id)
+        ),
+      };
+      return;
+    }
+
+    const document = await Document.findByPk(parsed.callback_id, {
+      userId: user.id,
+    });
+
+    if (!document || !can(user, "read", document)) {
+      ctx.body = {
+        response_type: "ephemeral",
+        replace_original: false,
+        text: t("You do not have access to this document", opts(user)),
+      };
+      return;
+    }
 
     // respond with a public message that will be posted in the original channel
     ctx.body = {
@@ -180,7 +195,7 @@ router.post(
       attachments: [
         presentMessageAttachment(
           document,
-          team,
+          user.team,
           document.collection,
           document.getSummary()
         ),
@@ -193,7 +208,7 @@ router.post(
 router.post(
   "hooks.slack",
   validate(T.HooksSlackCommandSchema),
-  async (ctx: APIContext<T.HooksSlackCommandReq>) => {
+  async (ctx: Context<T.HooksSlackCommandReq>) => {
     const { token, team_id, user_id, text } = ctx.input.body;
     verifySlackToken(token);
 
@@ -210,7 +225,7 @@ router.post(
         attachments: [
           {
             text: t(
-              "To search your workspace use {{ command }}. \nType {{ command2 }} help to display this help text.",
+              "To search your workspace, use {{ command }}.\nType {{ command2 }} help to display this help text.",
               {
                 command: `/outline keyword`,
                 command2: `/outline`,
@@ -238,12 +253,13 @@ router.post(
       return;
     }
 
-    const { results, total } = await SearchProviderManager.getProvider().searchForUser(user, options);
+    const { results, total } =
+      await SearchProviderManager.getProvider().searchForUser(user, options);
 
     await SearchQuery.create({
       userId: user ? user.id : null,
       teamId: user.teamId,
-      source: "slack",
+      source: SearchQuerySource.Slack,
       query: text,
       results: total,
     });
@@ -277,7 +293,7 @@ router.post(
       }
 
       ctx.body = {
-        text: t(`This is what we found for "{{ term }}"`, {
+        text: t("This is what we found for “{{ term }}”", {
           ...opts(user),
           term: text,
         }),
@@ -285,7 +301,7 @@ router.post(
       };
     } else {
       ctx.body = {
-        text: t(`No results for "{{ term }}"`, {
+        text: t("No results for “{{ term }}”", {
           ...opts(user),
           term: text,
         }),
@@ -387,6 +403,7 @@ async function findUserForRequest(
         model: User,
         as: "user",
         required: true,
+        where: { suspendedAt: { [Op.is]: null } },
       },
       {
         model: Team,
@@ -402,28 +419,42 @@ async function findUserForRequest(
     return integration.user;
   }
 
-  // Fallback to authentication provider if the user has Slack sign-in
-  const user = await User.findOne({
+  // Fallback to authentication provider if the user has Slack sign-in.
+  // Scoped via AuthenticationProvider to the matching Slack workspace so a
+  // colliding providerId from another team/provider cannot resolve.
+  const authentication = await UserAuthentication.findOne({
+    where: {
+      providerId: serviceUserId,
+    },
+    order: [["createdAt", "DESC"]],
     include: [
       {
-        where: {
-          providerId: serviceUserId,
-        },
-        order: [["createdAt", "DESC"]],
-        model: UserAuthentication,
-        as: "authentications",
+        model: AuthenticationProvider,
+        as: "authenticationProvider",
         required: true,
+        where: {
+          name: "slack",
+          providerId: serviceTeamId,
+        },
       },
       {
-        model: Team,
-        as: "team",
+        model: User,
+        as: "user",
         required: true,
+        where: { suspendedAt: { [Op.is]: null } },
+        include: [
+          {
+            model: Team,
+            as: "team",
+            required: true,
+          },
+        ],
       },
     ],
   });
 
-  if (user) {
-    return user;
+  if (authentication?.user) {
+    return authentication.user;
   }
 
   return;

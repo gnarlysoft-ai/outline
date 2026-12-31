@@ -1,4 +1,9 @@
-import { buildUser, buildStar, buildDocument } from "@server/test/factories";
+import {
+  buildDocument,
+  buildDraftDocument,
+  buildStar,
+  buildUser,
+} from "@server/test/factories";
 import { getTestServer } from "@server/test/support";
 
 const server = getTestServer();
@@ -7,11 +12,7 @@ describe("#stars.create", () => {
   it("should fail with status 400 bad request when both documentId and collectionId are missing", async () => {
     const user = await buildUser();
 
-    const res = await server.post("/api/stars.create", {
-      body: {
-        token: user.getJwtToken(),
-      },
-    });
+    const res = await server.post("/api/stars.create", user);
 
     const body = await res.json();
     expect(res.status).toEqual(400);
@@ -27,9 +28,8 @@ describe("#stars.create", () => {
       teamId: user.teamId,
     });
 
-    const res = await server.post("/api/stars.create", {
+    const res = await server.post("/api/stars.create", user, {
       body: {
-        token: user.getJwtToken(),
         documentId: document.id,
       },
     });
@@ -55,16 +55,45 @@ describe("#stars.list", () => {
       userId: user.id,
     });
 
-    const res = await server.post("/api/stars.list", {
-      body: {
-        token: user.getJwtToken(),
-      },
-    });
+    const res = await server.post("/api/stars.list", user);
 
     const body = await res.json();
     expect(res.status).toEqual(200);
     expect(body.data.stars.length).toEqual(1);
     expect(body.data.stars[0].id).toEqual(star.id);
+  });
+
+  it("should return a starred draft", async () => {
+    const user = await buildUser();
+    const draft = await buildDraftDocument({
+      teamId: user.teamId,
+      userId: user.id,
+      collectionId: null,
+    });
+    const star = await buildStar({ userId: user.id, documentId: draft.id });
+
+    const res = await server.post("/api/stars.list", user);
+    const body = await res.json();
+
+    expect(res.status).toEqual(200);
+    expect(body.data.stars.map((s: { id: string }) => s.id)).toEqual([star.id]);
+    expect(body.data.documents[0].id).toEqual(draft.id);
+  });
+
+  it("should not return another user's starred draft", async () => {
+    const user = await buildUser();
+    const published = await buildDocument({ teamId: user.teamId });
+    const draft = await buildDraftDocument({
+      teamId: user.teamId,
+      collectionId: published.collectionId,
+    });
+    await buildStar({ userId: user.id, documentId: draft.id });
+
+    const res = await server.post("/api/stars.list", user);
+    const body = await res.json();
+
+    expect(res.status).toEqual(200);
+    expect(body.data.documents).toEqual([]);
   });
 
   it("should require authentication", async () => {
@@ -76,11 +105,7 @@ describe("#stars.list", () => {
 describe("#stars.update", () => {
   it("should fail with status 400 bad request when id is missing", async () => {
     const user = await buildUser();
-    const res = await server.post("/api/stars.update", {
-      body: {
-        token: user.getJwtToken(),
-      },
-    });
+    const res = await server.post("/api/stars.update", user);
     const body = await res.json();
     expect(res.status).toEqual(400);
     expect(body.message).toEqual(
@@ -93,9 +118,8 @@ describe("#stars.update", () => {
     const star = await buildStar({
       userId: user.id,
     });
-    const res = await server.post("/api/stars.update", {
+    const res = await server.post("/api/stars.update", user, {
       body: {
-        token: user.getJwtToken(),
         id: star.id,
         index: "i",
       },
@@ -111,11 +135,7 @@ describe("#stars.update", () => {
 describe("#stars.delete", () => {
   it("should fail with status 400 bad request when id is missing", async () => {
     const user = await buildUser();
-    const res = await server.post("/api/stars.delete", {
-      body: {
-        token: user.getJwtToken(),
-      },
-    });
+    const res = await server.post("/api/stars.delete", user);
     const body = await res.json();
     expect(res.status).toEqual(400);
     expect(body.message).toEqual(
@@ -129,10 +149,9 @@ describe("#stars.delete", () => {
       userId: user.id,
     });
 
-    const res = await server.post("/api/stars.delete", {
+    const res = await server.post("/api/stars.delete", user, {
       body: {
         id: star.id,
-        token: user.getJwtToken(),
       },
     });
 

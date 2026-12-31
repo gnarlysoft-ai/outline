@@ -1,6 +1,9 @@
 import { randomUUID } from "node:crypto";
+import { EmptyResultError } from "sequelize";
 import { randomString } from "@shared/random";
-import slugify from "@shared/utils/slugify";
+import { CollectionPermission } from "@shared/types";
+import slugify from "@server/utils/slugify";
+import { createContext } from "@server/context";
 import {
   buildUser,
   buildGroup,
@@ -8,11 +11,37 @@ import {
   buildTeam,
   buildDocument,
 } from "@server/test/factories";
+import { withContext } from "@server/test/support";
 import Collection from "./Collection";
 import Document from "./Document";
+import Event from "./Event";
+import UserMembership from "./UserMembership";
 
 beforeEach(() => {
-  jest.resetAllMocks();
+  vi.resetAllMocks();
+});
+
+describe("#updateDeprecatedReason", () => {
+  it("should reject a reason when a stale collection has already been restored", async () => {
+    const user = await buildUser();
+    const collection = await buildCollection({
+      userId: user.id,
+      teamId: user.teamId,
+      archivedAt: new Date(),
+    });
+    await Collection.update(
+      { archivedAt: null },
+      { where: { id: collection.id } }
+    );
+
+    await expect(
+      withContext(user, (ctx) =>
+        collection.updateDeprecatedReason(ctx, "Outdated")
+      )
+    ).rejects.toThrow("The collection must be archived");
+    await collection.reload();
+    expect(collection.deprecatedReason).toBeNull();
+  });
 });
 
 describe("#url", () => {
@@ -21,6 +50,22 @@ describe("#url", () => {
       id: "1234",
     });
     expect(collection.path).toBe(`/collection/untitled-${collection.urlId}`);
+  });
+
+  it("should return correct url with slugified collection name", () => {
+    const path = Collection.getPath({
+      name: "Test Collection",
+      urlId: "abcdefghij",
+    });
+    expect(path).toBe("/collection/test-collection-abcdefghij");
+  });
+
+  it("should return untitled when collection name is empty", () => {
+    const path = Collection.getPath({
+      name: "",
+      urlId: "abcdefghij",
+    });
+    expect(path).toBe("/collection/untitled-abcdefghij");
   });
 });
 
@@ -41,7 +86,7 @@ describe("getDocumentParents", () => {
     expect(result ? result[0] : undefined).toBe(parent.id);
   });
 
-  it("should return array of parent document ids", async () => {
+  it("should return empty array for a root document", async () => {
     const parent = await buildDocument();
     const document = await buildDocument();
     const collection = await buildCollection({
@@ -307,20 +352,22 @@ describe("#updateDocument", () => {
 describe("#removeDocument", () => {
   it("should save if removing", async () => {
     const collection = await buildCollection();
+    const user = await buildUser({ teamId: collection.teamId });
     const document = await buildDocument({ collectionId: collection.id });
     await collection.reload();
 
-    jest.spyOn(collection, "save");
-    await collection.deleteDocument(document);
-    expect(collection.save).toHaveBeenCalled();
+    const saveSpy = vi.spyOn(collection, "save");
+    await collection.deleteDocument(createContext({ user }), document);
+    expect(saveSpy).toHaveBeenCalled();
   });
 
   it("should remove documents from root", async () => {
     const collection = await buildCollection();
+    const user = await buildUser({ teamId: collection.teamId });
     const document = await buildDocument({ collectionId: collection.id });
     await collection.reload();
 
-    await collection.deleteDocument(document);
+    await collection.deleteDocument(createContext({ user }), document);
     expect(collection.documentStructure!.length).toBe(0);
     // Verify that the document was removed
     const collectionDocuments = await Document.findAndCountAll({
@@ -333,6 +380,7 @@ describe("#removeDocument", () => {
 
   it("should remove a document with child documents", async () => {
     const collection = await buildCollection();
+    const user = await buildUser({ teamId: collection.teamId });
     const document = await buildDocument({ collectionId: collection.id });
     await collection.reload();
 
@@ -349,7 +397,38 @@ describe("#removeDocument", () => {
     await collection.addDocumentToStructure(newDocument);
     expect(collection.documentStructure![0].children.length).toBe(1);
     // Remove the document
-    await collection.deleteDocument(document);
+    await collection.deleteDocument(createContext({ user }), document);
+    expect(collection.documentStructure!.length).toBe(0);
+    const collectionDocuments = await Document.findAndCountAll({
+      where: {
+        collectionId: collection.id,
+      },
+    });
+    expect(collectionDocuments.count).toBe(0);
+  });
+
+  it("should remove a document with deeply nested child documents", async () => {
+    const collection = await buildCollection();
+    const user = await buildUser({ teamId: collection.teamId });
+    const document = await buildDocument({ collectionId: collection.id });
+    await collection.reload();
+
+    let parentDocumentId = document.id;
+    for (let depth = 0; depth < 5; depth++) {
+      const child = await buildDocument({
+        parentDocumentId,
+        collectionId: collection.id,
+        teamId: collection.teamId,
+        lastModifiedById: collection.createdById,
+        createdById: collection.createdById,
+        title: `Child document ${depth}`,
+        text: "content",
+      });
+      await collection.addDocumentToStructure(child);
+      parentDocumentId = child.id;
+    }
+
+    await collection.deleteDocument(createContext({ user }), document);
     expect(collection.documentStructure!.length).toBe(0);
     const collectionDocuments = await Document.findAndCountAll({
       where: {
@@ -361,6 +440,7 @@ describe("#removeDocument", () => {
 
   it("should remove a child document", async () => {
     const collection = await buildCollection();
+    const user = await buildUser({ teamId: collection.teamId });
     const document = await buildDocument({ collectionId: collection.id });
     await collection.reload();
 
@@ -379,7 +459,7 @@ describe("#removeDocument", () => {
     expect(collection.documentStructure!.length).toBe(1);
     expect(collection.documentStructure![0].children.length).toBe(1);
     // Remove the document
-    await collection.deleteDocument(newDocument);
+    await collection.deleteDocument(createContext({ user }), newDocument);
     const reloaded = await collection.reload();
     expect(reloaded!.documentStructure!.length).toBe(1);
     expect(reloaded!.documentStructure![0].children.length).toBe(0);
@@ -470,6 +550,47 @@ describe("#findByPk", () => {
     expect(response!.id).toBe(collection.id);
   });
 
+  it("should not allow a passed where to override the id", async () => {
+    const collection = await buildCollection();
+    const other = await buildCollection();
+
+    const response = await Collection.findByPk(collection.id, {
+      where: { id: other.id },
+    });
+    expect(response!.id).toBe(collection.id);
+
+    const byUrlId = await Collection.findByPk(collection.urlId, {
+      where: { urlId: other.urlId },
+    });
+    expect(byUrlId!.id).toBe(collection.id);
+  });
+
+  it("should throw the passed error when rejectOnEmpty is an error", async () => {
+    const error = new Error("does not exist");
+    await expect(
+      Collection.findByPk("0e8280ea-7b4c-40e5-98ba-ec8a2f00f5e8", {
+        rejectOnEmpty: error,
+      })
+    ).rejects.toThrow(error);
+  });
+
+  it("should throw when rejectOnEmpty is set and the id is malformed", async () => {
+    await expect(
+      Collection.findByPk("not a valid id", { rejectOnEmpty: true })
+    ).rejects.toThrow(EmptyResultError);
+
+    const error = new Error("does not exist");
+    await expect(
+      Collection.findByPk("not a valid id", { rejectOnEmpty: error })
+    ).rejects.toThrow(error);
+  });
+
+  it("should throw when rejectOnEmpty is set and the id is not a string", async () => {
+    await expect(
+      Collection.findByPk(123, { rejectOnEmpty: true })
+    ).rejects.toThrow(EmptyResultError);
+  });
+
   it("should not return documentStructure by default", async () => {
     const collection = await buildCollection();
     const response = await Collection.findByPk(collection.id);
@@ -547,5 +668,146 @@ describe("#setIndex", () => {
     });
     expect(anotherCollection.index).not.toBeNull();
     expect(anotherCollection.index).not.toEqual(collection.index);
+  });
+});
+
+describe("#archiveWithCtx", () => {
+  it("should archive the collection and its non-archived documents", async () => {
+    const team = await buildTeam();
+    const user = await buildUser({ teamId: team.id });
+    const collection = await buildCollection({ teamId: team.id });
+    const document = await buildDocument({
+      collectionId: collection.id,
+      teamId: team.id,
+      publishedAt: new Date(),
+    });
+    const alreadyArchived = await buildDocument({
+      collectionId: collection.id,
+      teamId: team.id,
+      publishedAt: new Date(),
+      archivedAt: new Date("2024-01-01"),
+    });
+
+    await withContext(user, (ctx) => collection.archiveWithCtx(ctx));
+
+    await Promise.all([
+      collection.reload(),
+      document.reload(),
+      alreadyArchived.reload(),
+    ]);
+
+    expect(collection.archivedAt).not.toBeNull();
+    expect(collection.archivedById).toBe(user.id);
+    expect(document.archivedAt).not.toBeNull();
+    expect(document.archivedAt?.getTime()).toBe(
+      collection.archivedAt!.getTime()
+    );
+    expect(document.lastModifiedById).toBe(user.id);
+    // Previously-archived documents keep their original archivedAt timestamp.
+    expect(alreadyArchived.archivedAt?.getTime()).toBe(
+      new Date("2024-01-01").getTime()
+    );
+  });
+
+  it("should leave documents in other collections untouched", async () => {
+    const team = await buildTeam();
+    const user = await buildUser({ teamId: team.id });
+    const collection = await buildCollection({ teamId: team.id });
+    const otherCollection = await buildCollection({ teamId: team.id });
+    const otherDocument = await buildDocument({
+      collectionId: otherCollection.id,
+      teamId: team.id,
+      publishedAt: new Date(),
+    });
+
+    await withContext(user, (ctx) => collection.archiveWithCtx(ctx));
+
+    await otherDocument.reload();
+    expect(otherDocument.archivedAt).toBeNull();
+  });
+});
+
+describe("#owners", () => {
+  const ownerEvents = (collectionId: string) =>
+    Event.findAll({
+      where: {
+        collectionId,
+        name: ["collections.add_owner", "collections.remove_owner"],
+      },
+      order: [["createdAt", "ASC"]],
+    }).then((events) => events.map((event) => [event.name, event.userId]));
+
+  it("should add an owner with the manage permission", async () => {
+    const user = await buildUser();
+    const owner = await buildUser({ teamId: user.teamId });
+    const collection = await buildCollection({ teamId: user.teamId });
+
+    await withContext(user, (ctx) => collection.addOwner(ctx, owner.id));
+
+    await collection.reload();
+    expect(collection.ownerIds).toEqual([owner.id]);
+    const membership = await UserMembership.findOne({
+      where: { collectionId: collection.id, userId: owner.id },
+      rejectOnEmpty: true,
+    });
+    expect(membership.permission).toEqual(CollectionPermission.Admin);
+    expect(await ownerEvents(collection.id)).toEqual([
+      ["collections.add_owner", owner.id],
+    ]);
+  });
+
+  it("should remove an owner and keep their access", async () => {
+    const user = await buildUser();
+    const owner = await buildUser({ teamId: user.teamId });
+    const collection = await buildCollection({ teamId: user.teamId });
+    await withContext(user, (ctx) => collection.addOwner(ctx, owner.id));
+
+    await withContext(user, (ctx) => collection.removeOwner(ctx, owner.id));
+
+    await collection.reload();
+    expect(collection.ownerIds).toEqual([]);
+    expect(
+      await UserMembership.count({
+        where: { collectionId: collection.id, userId: owner.id },
+      })
+    ).toEqual(1);
+    expect(await ownerEvents(collection.id)).toEqual([
+      ["collections.add_owner", owner.id],
+      ["collections.remove_owner", owner.id],
+    ]);
+  });
+
+  it("should keep owners added by another instance of the collection", async () => {
+    const user = await buildUser();
+    const first = await buildUser({ teamId: user.teamId });
+    const second = await buildUser({ teamId: user.teamId });
+    const collection = await buildCollection({ teamId: user.teamId });
+    const stale = await Collection.findByPk(collection.id, {
+      rejectOnEmpty: true,
+    });
+
+    await withContext(user, (ctx) => collection.addOwner(ctx, first.id));
+    await withContext(user, (ctx) => stale.addOwner(ctx, second.id));
+
+    await collection.reload();
+    expect(collection.ownerIds).toEqual([first.id, second.id]);
+    expect(await ownerEvents(collection.id)).toEqual([
+      ["collections.add_owner", first.id],
+      ["collections.add_owner", second.id],
+    ]);
+  });
+});
+
+describe("#accessibleIds", () => {
+  it("should include a new collection for its creator straight away", async () => {
+    const user = await buildUser();
+    await Collection.accessibleIds(user);
+
+    const collection = await buildCollection({
+      teamId: user.teamId,
+      userId: user.id,
+    });
+
+    expect(await Collection.accessibleIds(user)).toContain(collection.id);
   });
 });

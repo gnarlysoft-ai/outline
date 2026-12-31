@@ -1,4 +1,5 @@
 import { faker } from "@faker-js/faker";
+import { errToString } from "@shared/utils/error";
 import { CollectionPermission, UserRole } from "@shared/types";
 import { createContext } from "@server/context";
 import { Event } from "@server/models";
@@ -15,11 +16,12 @@ import User from "./User";
 import UserMembership from "./UserMembership";
 
 beforeAll(() => {
-  jest.useFakeTimers().setSystemTime(new Date("2018-01-02T00:00:00.000Z"));
+  vi.useFakeTimers();
+  vi.setSystemTime(new Date("2018-01-02T00:00:00.000Z"));
 });
 
 afterAll(() => {
-  jest.useRealTimers();
+  vi.useRealTimers();
 });
 
 describe("user model", () => {
@@ -53,6 +55,23 @@ describe("user model", () => {
     });
   });
 
+  describe("findByEmail", () => {
+    it("should match email case-insensitively within the workspace only", async () => {
+      const email = faker.internet.email().toLowerCase();
+      const user = await buildUser({ email: email.toUpperCase() });
+      const otherTeamUser = await buildUser();
+
+      const found = await User.findByEmail(createContext({ user }), email);
+      expect(found?.id).toEqual(user.id);
+
+      const notFound = await User.findByEmail(
+        createContext({ user: otherTeamUser }),
+        email
+      );
+      expect(notFound).toBeNull();
+    });
+  });
+
   describe("create", () => {
     it("should not allow URLs in name", async () => {
       await expect(
@@ -72,6 +91,30 @@ describe("user model", () => {
           name: "wwwww",
         })
       ).resolves.toBeDefined();
+    });
+  });
+
+  describe("ip setters", () => {
+    it("normalizes lastActiveIp and lastSignedInIp on assignment", async () => {
+      const user = await buildUser();
+
+      user.lastActiveIp = "::ffff:127.0.0.1";
+      user.lastSignedInIp = "203.0.113.1, 70.41.3.18";
+      await user.save({ hooks: false });
+
+      expect(user.lastActiveIp).toBe("127.0.0.1");
+      expect(user.lastSignedInIp).toBe("203.0.113.1");
+    });
+
+    it("nulls out invalid IP values without failing validation", async () => {
+      const user = await buildUser();
+
+      user.lastActiveIp = "unknown";
+      user.lastSignedInIp = "not-an-ip";
+      await expect(user.save({ hooks: false })).resolves.toBeDefined();
+
+      expect(user.lastActiveIp).toBeNull();
+      expect(user.lastSignedInIp).toBeNull();
     });
   });
 
@@ -98,7 +141,7 @@ describe("user model", () => {
         error = err;
       }
 
-      expect(error && error.message).toContain("Cannot delete last user");
+      expect(errToString(error)).toContain("Cannot delete last user");
     });
 
     it("should prevent last admin from deleting account", async () => {
@@ -114,7 +157,7 @@ describe("user model", () => {
         error = err;
       }
 
-      expect(error && error.message).toContain("Cannot delete account");
+      expect(errToString(error)).toContain("Cannot delete account");
     });
 
     it("should not prevent multiple admin from deleting account", async () => {
@@ -152,10 +195,33 @@ describe("user model", () => {
     });
   });
 
-  describe("getJwtToken", () => {
+  describe("suspend", () => {
+    it("should prevent suspending the last active admin", async () => {
+      const admin = await buildAdmin();
+      await buildAdmin({
+        teamId: admin.teamId,
+        suspendedAt: new Date(),
+      });
+
+      await expect(admin.update({ suspendedAt: new Date() })).rejects.toThrow(
+        "At least one admin is required"
+      );
+    });
+
+    it("should allow suspending an admin when another admin is active", async () => {
+      const admin = await buildAdmin();
+      await buildAdmin({ teamId: admin.teamId });
+
+      await admin.update({ suspendedAt: new Date() });
+      await admin.reload();
+      expect(admin.suspendedAt).toBeTruthy();
+    });
+  });
+
+  describe("getSessionToken", () => {
     it("should set JWT secret", async () => {
       const user = await buildUser();
-      expect(user.getJwtToken()).toBeTruthy();
+      expect(user.getSessionToken()).toBeTruthy();
     });
   });
 
@@ -203,6 +269,22 @@ describe("user model", () => {
       expect(response[0]).toEqual(collection.id);
     });
 
+    it("should not return a cached response after a role change", async () => {
+      const team = await buildTeam();
+      const user = await buildGuestUser({
+        teamId: team.id,
+      });
+      const collection = await buildCollection({
+        teamId: team.id,
+        permission: CollectionPermission.ReadWrite,
+      });
+      expect(await user.collectionIds()).toEqual([]);
+
+      await user.update({ role: UserRole.Member });
+
+      expect(await user.collectionIds()).toEqual([collection.id]);
+    });
+
     it("should not return private collections", async () => {
       const team = await buildTeam();
       const user = await buildUser({
@@ -234,6 +316,36 @@ describe("user model", () => {
       const response = await user.collectionIds();
       expect(response.length).toEqual(1);
       expect(response[0]).toEqual(collection.id);
+    });
+
+    it("should not return a cached response after a membership change", async () => {
+      const team = await buildTeam();
+      const user = await buildUser({
+        teamId: team.id,
+      });
+      const collection = await buildCollection({
+        teamId: team.id,
+        permission: null,
+      });
+      expect(await user.collectionIds()).toEqual([]);
+
+      const membership = await sequelize.transaction((transaction) =>
+        UserMembership.create(
+          {
+            createdById: user.id,
+            collectionId: collection.id,
+            userId: user.id,
+            permission: CollectionPermission.Read,
+          },
+          { transaction }
+        )
+      );
+      expect(await user.collectionIds()).toEqual([collection.id]);
+
+      await sequelize.transaction((transaction) =>
+        membership.destroy({ transaction })
+      );
+      expect(await user.collectionIds()).toEqual([]);
     });
   });
 

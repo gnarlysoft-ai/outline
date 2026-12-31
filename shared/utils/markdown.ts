@@ -38,3 +38,70 @@ export const escape = function (text: string) {
 export const unescape = function (text: string) {
   return text.replace(/\\([\\*+-\d.])/g, "$1");
 };
+
+/**
+ * Pattern source for the label of a markdown link, without its brackets. The
+ * label can hold escaped characters and one level of balanced brackets, such
+ * as a linked image.
+ */
+export const markdownLinkLabel = String.raw`(?:\\.|[^[\]\\]|\[(?:\\.|[^[\]\\])*\])*`;
+
+/**
+ * Matches a markdown link or image, capturing its label and the text between
+ * its parentheses. The destination can hold one level of balanced
+ * parentheses.
+ */
+const linkRegex = new RegExp(
+  String.raw`(!?\[)(${markdownLinkLabel})\]\(((?:[^()]|\([^()]*\))*)\)`,
+  "g"
+);
+
+/**
+ * Replaces the destination of every markdown link and image in a string.
+ *
+ * Understands the angle-bracket form used when a destination contains spaces,
+ * and preserves any link title.
+ *
+ * @param text The markdown text to rewrite.
+ * @param replace Called with each destination and the link label; return the
+ *   replacement, or undefined to leave the link as it was written.
+ * @returns The markdown with replaced destinations.
+ */
+export function replaceMarkdownLinks(
+  text: string,
+  replace: (href: string, label: string) => string | undefined
+): string {
+  return text.replace(
+    linkRegex,
+    (_match, opening: string, label: string, target: string) => {
+      const leading = target.length - target.trimStart().length;
+      const trimmed = target.trim();
+
+      // Links nested in the label, such as a linked image, are replaced too.
+      const prefix = `${opening}${replaceMarkdownLinks(label, replace)}](`;
+
+      let href: string;
+      let title: string;
+
+      if (trimmed.startsWith("<")) {
+        const end = trimmed.indexOf(">");
+        if (end === -1) {
+          return `${prefix}${target})`;
+        }
+        href = trimmed.slice(1, end);
+        title = target.slice(leading + end + 1);
+      } else {
+        [href] = trimmed.split(/\s/, 1);
+        if (!href) {
+          return `${prefix}${target})`;
+        }
+        title = target.slice(leading + href.length);
+      }
+
+      const replacement = replace(href, label);
+      return replacement === undefined
+        ? `${prefix}${target})`
+        : `${prefix}${replacement}${title})`;
+    }
+  );
+}

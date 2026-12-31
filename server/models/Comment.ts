@@ -1,25 +1,38 @@
 import { Node } from "prosemirror-model";
-import type { InferAttributes, InferCreationAttributes } from "sequelize";
+import type {
+  CreateOptions,
+  InferAttributes,
+  InferCreationAttributes,
+  InstanceUpdateOptions,
+  WhereOptions,
+} from "sequelize";
+import { Op } from "sequelize";
 import {
   DataType,
   BelongsTo,
+  BeforeCreate,
   ForeignKey,
   Column,
   Table,
   Length,
   DefaultScope,
   AfterDestroy,
+  AfterUpdate,
 } from "sequelize-typescript";
 import type { ProsemirrorData, ReactionSummary } from "@shared/types";
+import { CommentStatusFilter } from "@shared/types";
 import { ProsemirrorHelper } from "@shared/utils/ProsemirrorHelper";
 import { CommentValidation } from "@shared/validations";
-import { basicSchema } from "@server/editor";
+import { commentSchema, serializer } from "@server/editor";
 import { ValidationError } from "@server/errors";
+import { afterCommit } from "@server/storage/transaction";
+import { CacheHelper } from "@server/utils/CacheHelper";
+import { RedisPrefixHelper } from "@server/utils/RedisPrefixHelper";
 import Document from "./Document";
+import type { Context } from "@server/types";
 import User from "./User";
 import { type HookContext } from "./base/Model";
 import ParanoidModel from "./base/ParanoidModel";
-import Fix from "./decorators/Fix";
 import TextLength from "./validators/TextLength";
 import { SkipChangeset } from "./decorators/Changeset";
 
@@ -38,7 +51,6 @@ import { SkipChangeset } from "./decorators/Changeset";
   ],
 }))
 @Table({ tableName: "comments", modelName: "comment" })
-@Fix
 class Comment extends ParanoidModel<
   InferAttributes<Comment>,
   Partial<InferCreationAttributes<Comment>>
@@ -91,6 +103,124 @@ class Comment extends ParanoidModel<
   @Column(DataType.UUID)
   parentCommentId: string;
 
+  // static methods
+
+  /**
+   * Finds the comments that the user in the context can access, restricted to
+   * a single document or collection when one is given, along with the total
+   * for pagination.
+   *
+   * @param ctx The context with the user and the transaction.
+   * @param options Filters, ordering, and pagination for the query.
+   * @returns The matching comments and the total number that match.
+   */
+  static async findAllWithCtx(
+    ctx: Context,
+    options: {
+      /** Only comments on this document, which the caller has authorized. */
+      document?: Document | null;
+      /** Only comments in this collection, which the caller has authorized. */
+      collectionId?: string;
+      /** Only replies to this comment. */
+      parentCommentId?: string;
+      /** Only comments with these resolution states. */
+      statusFilter?: CommentStatusFilter[];
+      /** Whether to load and attach the document each comment belongs to. */
+      includeDocuments?: boolean;
+      sort?: string;
+      direction?: "ASC" | "DESC";
+      offset?: number;
+      limit?: number;
+    }
+  ): Promise<{ comments: Comment[]; total: number }> {
+    const { user } = ctx.auth;
+    const {
+      document,
+      collectionId,
+      parentCommentId,
+      statusFilter,
+      includeDocuments,
+      sort = "createdAt",
+      direction = "DESC",
+      offset,
+      limit,
+    } = options;
+
+    const statusQuery: WhereOptions<Comment>[] = [];
+    if (statusFilter?.includes(CommentStatusFilter.Resolved)) {
+      statusQuery.push({ resolvedById: { [Op.not]: null } });
+    }
+    if (statusFilter?.includes(CommentStatusFilter.Unresolved)) {
+      statusQuery.push({ resolvedById: null });
+    }
+
+    const and: WhereOptions<Comment>[] = [];
+    if (document) {
+      and.push({ documentId: document.id });
+    }
+    if (parentCommentId) {
+      and.push({ parentCommentId });
+    }
+    if (statusQuery.length) {
+      and.push({ [Op.or]: statusQuery });
+    }
+
+    // Without a document the join restricts results to documents the user
+    // can access. It loads no columns, the document is attached separately.
+    const include = document
+      ? []
+      : [
+          {
+            model: Document.scope("published"),
+            required: true,
+            attributes: [],
+            where: {
+              [Op.and]: [
+                await Document.accessibleWhere(user, {
+                  transaction: ctx.transaction,
+                }),
+                ...(collectionId ? [{ collectionId }] : []),
+              ],
+            },
+          },
+        ];
+
+    const { rows: comments, count: total } = await this.findAndCountAll({
+      transaction: ctx.transaction,
+      where: { [Op.and]: and },
+      include,
+      order: [
+        [sort, direction],
+        ["id", direction],
+      ],
+      offset,
+      limit,
+    });
+
+    if (document) {
+      comments.forEach((comment) => (comment.document = document));
+    } else if (includeDocuments) {
+      // Each document is loaded once so comments on the same document share
+      // an instance, and with it the memoized comment marks.
+      const documents = await Document.unsafeFindAll({
+        scope: "withoutState",
+        transaction: ctx.transaction,
+        where: {
+          id: [...new Set(comments.map((comment) => comment.documentId))],
+        },
+      });
+      const documentsById = new Map(documents.map((doc) => [doc.id, doc]));
+      comments.forEach((comment) => {
+        const doc = documentsById.get(comment.documentId);
+        if (doc) {
+          comment.document = doc;
+        }
+      });
+    }
+
+    return { comments, total };
+  }
+
   // methods
 
   /**
@@ -137,32 +267,103 @@ class Comment extends ParanoidModel<
    * @returns The plain text representation of the comment data
    */
   public toPlainText() {
-    const node = Node.fromJSON(basicSchema, this.data);
+    const node = Node.fromJSON(commentSchema, this.data);
     return ProsemirrorHelper.toPlainText(node);
+  }
+
+  /**
+   * Convert the comment data to markdown.
+   *
+   * @returns The markdown representation of the comment data
+   */
+  public toMarkdown() {
+    const node = Node.fromJSON(commentSchema, this.data);
+    return serializer
+      .serialize(node)
+      .replace(/(^|\n)\\(\n|$)/g, "\n\n")
+      .trim();
   }
 
   // hooks
 
+  // A reply must belong to a thread root in the same document, so that a
+  // thread is never more than one level deep. A reply created on an
+  // already-resolved thread inherits the parent's resolved state so the
+  // resolvedAt column alone can answer "is this thread resolved?" — keeping
+  // read queries simple and the counter cache index-only.
+  @BeforeCreate
+  public static async validateParentComment(
+    model: Comment,
+    options: CreateOptions<InferAttributes<Comment>>
+  ) {
+    if (!model.parentCommentId) {
+      return;
+    }
+    const parent = await this.unscoped().findOne({
+      where: {
+        id: model.parentCommentId,
+        documentId: model.documentId,
+      },
+      transaction: options.transaction,
+      lock: options.transaction
+        ? { level: options.transaction.LOCK.NO_KEY_UPDATE, of: this }
+        : undefined,
+    });
+    if (!parent) {
+      throw ValidationError("Parent comment must belong to the same document");
+    }
+    if (parent.parentCommentId) {
+      throw ValidationError("Cannot reply to a reply");
+    }
+    if (!model.resolvedAt && parent.resolvedAt) {
+      model.resolvedAt = parent.resolvedAt;
+      model.resolvedById = parent.resolvedById;
+    }
+  }
+
+  // When a thread root is resolved or unresolved, propagate the same state to
+  // its replies and invalidate the document's commentCount counter cache.
+  @AfterUpdate
+  public static async cascadeResolvedToReplies(
+    model: Comment,
+    options: InstanceUpdateOptions<InferAttributes<Comment>>
+  ) {
+    if (!model.changed("resolvedAt")) {
+      return;
+    }
+
+    if (model.parentCommentId === null) {
+      await this.update(
+        {
+          resolvedAt: model.resolvedAt,
+          resolvedById: model.resolvedById,
+        },
+        {
+          where: { parentCommentId: model.id, documentId: model.documentId },
+          transaction: options.transaction,
+          hooks: false,
+        }
+      );
+    }
+
+    await afterCommit(options.transaction, () =>
+      CacheHelper.removeData(
+        RedisPrefixHelper.getCounterCacheKey(
+          "Document",
+          "unresolvedComments",
+          model.documentId
+        )
+      )
+    );
+  }
+
   @AfterDestroy
   public static async deleteChildComments(model: Comment, ctx: HookContext) {
-    const { transaction } = ctx;
-
-    const lock = transaction
-      ? {
-          level: transaction.LOCK.UPDATE,
-          of: this,
-        }
-      : undefined;
-
-    const childComments = await this.findAll({
-      where: { parentCommentId: model.id },
-      transaction,
-      lock,
+    await this.destroy({
+      where: { parentCommentId: model.id, documentId: model.documentId },
+      transaction: ctx.transaction,
+      hooks: false,
     });
-
-    await Promise.all(
-      childComments.map((childComment) => childComment.destroy({ transaction }))
-    );
   }
 }
 

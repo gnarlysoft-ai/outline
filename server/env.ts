@@ -1,5 +1,4 @@
 /* oxlint-disable no-console */
-// oxlint-disable-next-line import/order
 import environment from "./utils/environment";
 import os from "node:os";
 import wellKnownServices from "nodemailer/lib/well-known/services.json";
@@ -13,8 +12,9 @@ import {
   IsNumber,
   IsIn,
   IsBoolean,
+  Min,
 } from "class-validator";
-import uniq from "lodash/uniq";
+import { uniq } from "es-toolkit/compat";
 import { languages } from "@shared/i18n";
 import { Day, Hour } from "@shared/utils/time";
 import {
@@ -167,10 +167,12 @@ export class Environment {
   );
 
   /**
-   * Database connection pool configuration.
+   * Database connection pool configuration. At least two connections are
+   * needed, as some operations query outside of a transaction they hold open.
    */
   @IsNumber()
   @IsOptional()
+  @Min(2)
   public DATABASE_CONNECTION_POOL_MAX = this.toOptionalNumber(
     environment.DATABASE_CONNECTION_POOL_MAX
   );
@@ -198,6 +200,51 @@ export class Environment {
    * set then the collaboration service must be ran as a singleton.
    */
   public REDIS_COLLABORATION_URL = environment.REDIS_COLLABORATION_URL;
+
+  /**
+   * The interval in milliseconds between redis connection healthchecks. Each
+   * healthcheck issues a PING and forces a reconnect if it fails.
+   */
+  @IsNumber()
+  @Min(1000)
+  public REDIS_HEALTHCHECK_INTERVAL = parseInt(
+    environment.REDIS_HEALTHCHECK_INTERVAL || "30000",
+    10
+  );
+
+  /**
+   * The timeout in milliseconds for a redis healthcheck PING before the
+   * connection is considered stuck and forcibly reconnected.
+   */
+  @IsNumber()
+  @Min(100)
+  public REDIS_HEALTHCHECK_TIMEOUT = parseInt(
+    environment.REDIS_HEALTHCHECK_TIMEOUT || "5000",
+    10
+  );
+
+  /**
+   * The time in milliseconds that a redis connection can stay unavailable
+   * before the process exits, so that the process manager can restart it.
+   */
+  @IsNumber()
+  @Min(1000)
+  public REDIS_UNAVAILABLE_TIMEOUT = parseInt(
+    environment.REDIS_UNAVAILABLE_TIMEOUT || "300000",
+    10
+  );
+
+  /**
+   * The timeout in milliseconds for a command on the redis connection used for
+   * ephemeral data such as caches, locks and rate limits, after which the
+   * command fails.
+   */
+  @IsNumber()
+  @Min(100)
+  public REDIS_EPHEMERAL_COMMAND_TIMEOUT = parseInt(
+    environment.REDIS_EPHEMERAL_COMMAND_TIMEOUT || "500",
+    10
+  );
 
   /**
    * The fully qualified, external facing domain name of the server.
@@ -319,6 +366,7 @@ export class Environment {
 
   /**
    * A comma list of which services should be enabled on this instance – defaults to all.
+   * The "admin" service is only available in development.
    *
    * If a services flag is passed it takes priority over the environment variable
    * for example: --services=web,worker
@@ -348,6 +396,28 @@ export class Environment {
    */
   @IsOptional()
   public PROXY_IP_HEADER = this.toOptionalString(environment.PROXY_IP_HEADER);
+
+  /**
+   * Whether to trust the X-Forwarded-* headers (e.g. X-Forwarded-For,
+   * X-Forwarded-Proto) set by an upstream proxy or load balancer. Defaults to
+   * true for backwards compat. Set to false if not running behind a proxy in production.
+   */
+  @IsBoolean()
+  public PROXY_HEADERS_TRUSTED = this.toBoolean(
+    environment.PROXY_HEADERS_TRUSTED ?? "true"
+  );
+
+  /**
+   * The number of trusted proxies in front of the app. The client IP is read
+   * this many entries from the end of the proxy IP header, as earlier entries
+   * can be supplied by the client. Defaults to reading the first entry.
+   */
+  @IsOptional()
+  @IsNumber()
+  @Min(1)
+  public PROXY_MAX_IPS_COUNT = this.toOptionalNumber(
+    environment.PROXY_MAX_IPS_COUNT
+  );
 
   /**
    * Should the installation send anonymized statistics to the maintainers.
@@ -471,7 +541,7 @@ export class Environment {
   public RELEASE = this.toOptionalString(environment.RELEASE);
 
   /**
-   * A Google Analytics tracking ID, supports v3 or v4 properties.
+   * A Google Analytics 4 measurement ID.
    */
   @Public
   @IsOptional()
@@ -558,6 +628,20 @@ export class Environment {
     this.toOptionalNumber(environment.RATE_LIMITER_DURATION_WINDOW) ?? 60;
 
   /**
+   * Multiplier applied to the per-endpoint API rate limits. Allows operators to
+   * uniformly scale the hard-coded route-level limits up or down without
+   * touching code. A value of 1 (the default) preserves the built-in limits.
+   * Effective per-endpoint limits are scaled by this value, rounded to the
+   * nearest integer, and clamped to a minimum of 1.
+   */
+  @IsOptional()
+  @IsNumber()
+  @Min(0)
+  @CannotUseWithout("RATE_LIMITER_ENABLED")
+  public RATE_LIMITER_MULTIPLIER =
+    this.toOptionalFloat(environment.RATE_LIMITER_MULTIPLIER) ?? 1;
+
+  /**
    * Set max allowed upload size for file attachments.
    * @deprecated Use FILE_STORAGE_UPLOAD_MAX_SIZE instead
    */
@@ -599,6 +683,38 @@ export class Environment {
   public AWS_S3_ACCELERATE_URL = environment.AWS_S3_ACCELERATE_URL ?? "";
 
   /**
+   * Optional CloudFront distribution URL for serving attachment downloads.
+   * Uploads continue to use the S3 endpoint directly. When set together with
+   * AWS_CLOUDFRONT_KEY_PAIR_ID and a private key, signed CloudFront URLs are
+   * used for downloads. If signing credentials are missing, S3 presigned URLs
+   * are used instead.
+   * Example: https://d1a2b3c4d5e6f.cloudfront.net (no trailing slash)
+   */
+  @IsOptional()
+  public AWS_CLOUDFRONT_URL = this.toOptionalString(
+    environment.AWS_CLOUDFRONT_URL
+  );
+
+  /**
+   * CloudFront key pair ID for signed download URLs. Required together with a
+   * private key when AWS_CLOUDFRONT_URL is set.
+   */
+  @IsOptional()
+  public AWS_CLOUDFRONT_KEY_PAIR_ID = this.toOptionalString(
+    environment.AWS_CLOUDFRONT_KEY_PAIR_ID
+  );
+
+  /**
+   * PEM-encoded RSA private key for CloudFront signed URLs, or a base64-encoded
+   * PEM string on a single line. Use a YAML block scalar in docker-compose for
+   * multi-line PEM values.
+   */
+  @IsOptional()
+  public AWS_CLOUDFRONT_PRIVATE_KEY = this.toOptionalString(
+    environment.AWS_CLOUDFRONT_PRIVATE_KEY
+  );
+
+  /**
    * Optional AWS S3 endpoint URL for file attachments.
    */
   @Public
@@ -627,6 +743,16 @@ export class Environment {
    */
   @IsOptional()
   public AWS_S3_ACL = environment.AWS_S3_ACL ?? "private";
+
+  /**
+   * Which HTTP method to use for presigned uploads to S3-compatible storage.
+   * "post" uses multipart form upload (traditional S3 presigned POST).
+   * "put" uses a single PUT request with a presigned URL (required for
+   * providers like Cloudflare R2 that do not support presigned POST).
+   */
+  @IsIn(["put", "post"])
+  public AWS_S3_UPLOAD_METHOD =
+    this.toOptionalString(environment.AWS_S3_UPLOAD_METHOD) ?? "post";
 
   /**
    * Which file storage system to use
@@ -732,6 +858,16 @@ export class Environment {
   @IsBoolean()
   public OAUTH_DISABLE_DCR = this.toBoolean(
     environment.OAUTH_DISABLE_DCR ?? "false"
+  );
+
+  /**
+   * Whether to disable OAuth Client ID Metadata Documents (CIMD). When set to
+   * true, clients must use Dynamic Client Registration instead. Use this when
+   * the server cannot fetch metadata documents from client hosts.
+   */
+  @IsBoolean()
+  public OAUTH_DISABLE_CIMD = this.toBoolean(
+    environment.OAUTH_DISABLE_CIMD ?? "false"
   );
 
   /**
@@ -846,6 +982,13 @@ export class Environment {
     return this.ENVIRONMENT === "test";
   }
 
+  /**
+   * Returns the port that the Vite development server listens on.
+   */
+  public get vitePort() {
+    return this.PORT + 1;
+  }
+
   protected toOptionalString(value: string | undefined) {
     return value ? value : undefined;
   }
@@ -856,6 +999,10 @@ export class Environment {
 
   protected toOptionalNumber(value: string | undefined) {
     return value ? parseInt(value, 10) : undefined;
+  }
+
+  protected toOptionalFloat(value: string | undefined) {
+    return value ? parseFloat(value) : undefined;
   }
 
   /**

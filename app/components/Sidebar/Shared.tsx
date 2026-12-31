@@ -1,23 +1,28 @@
 import { useKBar } from "kbar";
 import { observer } from "mobx-react";
 import { SearchIcon } from "outline-icons";
-import { useCallback, useEffect } from "react";
+import { useCallback, useEffect, useMemo } from "react";
 import { useTranslation } from "react-i18next";
 import styled from "styled-components";
+import { HEADER_HEIGHT } from "@shared/constants";
 import { s } from "@shared/styles";
-import { ProsemirrorHelper } from "@shared/utils/ProsemirrorHelper";
-import { metaDisplay } from "@shared/utils/keyboard";
+import { breakpoint } from "@shared/styles/breakpoint";
+import { ProsemirrorDataHelper } from "@shared/utils/ProsemirrorDataHelper";
+import { metaDisplay, shortcutSeparator } from "@shared/utils/keyboard";
 import type Share from "~/models/Share";
 import Flex from "~/components/Flex";
 import Scrollable from "~/components/Scrollable";
 import useCurrentUser from "~/hooks/useCurrentUser";
+import useShareBranding from "~/hooks/useShareBranding";
 import useStores from "~/hooks/useStores";
 import history from "~/utils/history";
 import { homePath, sharedModelPath } from "~/utils/routeHelpers";
 import { AvatarSize } from "../Avatar";
-import { useTeamContext } from "../TeamContext";
 import TeamLogo from "../TeamLogo";
 import Sidebar from "./Sidebar";
+import SidebarExpansionContext, {
+  useSidebarExpansionState,
+} from "./components/SidebarExpansionContext";
 import Section from "./components/Section";
 import { SharedCollectionLink } from "./components/SharedCollectionLink";
 import { SharedDocumentLink } from "./components/SharedDocumentLink";
@@ -28,26 +33,34 @@ type Props = {
 };
 
 function SharedSidebar({ share }: Props) {
-  const team = useTeamContext();
   const user = useCurrentUser({ rejectOnEmpty: false });
   const { ui, documents, collections } = useStores();
   const { t } = useTranslation();
   const { query } = useKBar();
 
-  const teamAvailable = !!team?.name;
+  const { displayName, displayLogoUrl, displayLogoModel, brandingAvailable } =
+    useShareBranding(share);
   const rootNode = share.tree;
   const shareId = share.urlId || share.id;
   const collection = collections.get(rootNode?.id);
   const hideRootNode = collection
-    ? ProsemirrorHelper.isEmptyData(collection?.data)
+    ? ProsemirrorDataHelper.isEmpty(collection.data)
     : false;
 
   const handleOpenSearch = useCallback(() => {
     query.toggle();
   }, [query]);
 
+  const rootChildren = useMemo(
+    () => (rootNode ? [rootNode] : undefined),
+    [rootNode]
+  );
+  const expansion = useSidebarExpansionState(rootChildren);
+
   useEffect(() => {
     ui.tocVisible = share.showTOC;
+    // Only seed the initial visibility, the user can toggle it afterwards.
+    // oxlint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   if (!rootNode?.children.length) {
@@ -55,12 +68,17 @@ function SharedSidebar({ share }: Props) {
   }
 
   return (
-    <Sidebar canCollapse={false}>
-      {teamAvailable && (
+    <Sidebar canCollapse={false} showAccountMenu={false}>
+      {brandingAvailable && (
         <SidebarButton
-          title={team.name}
+          title={displayName}
           image={
-            <TeamLogo model={team} size={AvatarSize.XLarge} alt={t("Logo")} />
+            <TeamLogo
+              model={displayLogoModel}
+              src={displayLogoUrl ?? undefined}
+              size={AvatarSize.XLarge}
+              alt={t("Logo")}
+            />
           }
           disabled={hideRootNode}
           onClick={
@@ -71,32 +89,35 @@ function SharedSidebar({ share }: Props) {
         />
       )}
       <ScrollContainer topShadow flex>
-        <TopSection>
+        <TopSection $hasBranding={brandingAvailable}>
           <SearchButton onClick={handleOpenSearch}>
             <SearchIcon size={20} />
             <SearchLabel>{t("Search")}</SearchLabel>
-            <Shortcut>{metaDisplay}K</Shortcut>
+            <Shortcut>
+              {metaDisplay}
+              {shortcutSeparator}K
+            </Shortcut>
           </SearchButton>
         </TopSection>
-        <Section>
-          {share.collectionId ? (
-            <SharedCollectionLink
-              node={rootNode}
-              shareId={shareId}
-              hideRootNode={hideRootNode}
-            />
-          ) : (
-            <SharedDocumentLink
-              index={0}
-              // If the root node has an icon we need some extra space for it
-              depth={rootNode.icon ? 1 : 0}
-              shareId={shareId}
-              node={rootNode}
-              prefetchDocument={documents.prefetchDocument}
-              activeDocumentId={ui.activeDocumentId}
-              activeDocument={documents.active}
-            />
-          )}
+        <Section as="nav" aria-label={t("Documents")}>
+          <SidebarExpansionContext.Provider value={expansion}>
+            {share.collectionId ? (
+              <SharedCollectionLink
+                node={rootNode}
+                shareId={shareId}
+                hideRootNode={hideRootNode}
+              />
+            ) : (
+              <SharedDocumentLink
+                index={0}
+                // If the root node has an icon we need some extra space for it
+                depth={rootNode.icon ? 1 : 0}
+                shareId={shareId}
+                node={rootNode}
+                prefetchDocument={documents.prefetchDocument}
+              />
+            )}
+          </SidebarExpansionContext.Provider>
         </Section>
       </ScrollContainer>
     </Sidebar>
@@ -107,9 +128,16 @@ const ScrollContainer = styled(Scrollable)`
   padding-bottom: 16px;
 `;
 
-const TopSection = styled(Flex)`
+const TopSection = styled(Flex)<{ $hasBranding: boolean }>`
   padding: 8px;
   flex-shrink: 0;
+
+  /* Search is in the header on mobile. Keep the items clear of the header. */
+  ${breakpoint("mobile", "tablet")`
+    padding: 0;
+    min-height: ${(props: { $hasBranding: boolean }) =>
+      props.$hasBranding ? 0 : HEADER_HEIGHT}px;
+  `}
 `;
 
 const SearchButton = styled.button`
@@ -118,7 +146,7 @@ const SearchButton = styled.button`
   gap: 8px;
   width: 100%;
   padding: 6px 12px;
-  margin: 8px 0;
+  margin: 4px 0 12px;
   border: 1px solid ${s("inputBorder")};
   border-radius: 16px;
   background: ${s("background")};
@@ -130,16 +158,21 @@ const SearchButton = styled.button`
     border-color: ${s("inputBorderFocused")};
     color: ${s("textSecondary")};
   }
+
+  ${breakpoint("mobile", "tablet")`
+    display: none;
+  `}
 `;
 
 const SearchLabel = styled.span`
   flex-grow: 1;
-  text-align: left;
+  text-align: start;
 `;
 
 const Shortcut = styled.span`
   flex-shrink: 0;
   font-size: 13px;
+  font-feature-settings: "cv08", "zero";
 `;
 
 export default observer(SharedSidebar);

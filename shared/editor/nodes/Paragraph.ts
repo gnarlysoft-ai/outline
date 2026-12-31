@@ -53,12 +53,8 @@ export default class Paragraph extends Node {
   toMarkdown(state: MarkdownSerializerState, node: ProsemirrorNode) {
     // render empty paragraphs as hard breaks to ensure that newlines are
     // persisted between reloads (this breaks from markdown tradition)
-    if (
-      node.textContent.trim() === "" &&
-      node.childCount === 0 &&
-      !state.inTable
-    ) {
-      state.write(state.options.softBreak ? "\n" : "\\\n");
+    if (node.childCount === 0 && !state.inTable) {
+      state.write(state.options.commonMark ? "\n" : "\\\n");
     } else {
       state.renderInline(node);
       state.closeBlock(node);

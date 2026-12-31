@@ -1,27 +1,27 @@
 import path from "node:path";
-import Router from "koa-router";
+import Router from "@koa/router";
 import contentDisposition from "content-disposition";
-import JSZip from "jszip";
-import escapeRegExp from "lodash/escapeRegExp";
+import { escapeRegExp } from "es-toolkit/compat";
 import mime from "mime-types";
-import { UserRole } from "@shared/types";
+import { ExportContentType, UserRole } from "@shared/types";
 import { RevisionHelper } from "@shared/utils/RevisionHelper";
-import slugify from "@shared/utils/slugify";
+import slugify from "@server/utils/slugify";
 import { ValidationError, IncorrectEditionError } from "@server/errors";
-import Logger from "@server/logging/Logger";
 import auth from "@server/middlewares/authentication";
 import { rateLimiter } from "@server/middlewares/rateLimiter";
 import { transaction } from "@server/middlewares/transaction";
 import validate from "@server/middlewares/validate";
 import { Attachment, Document, Revision } from "@server/models";
+import AttachmentHelper from "@server/models/helpers/AttachmentHelper";
 import { DocumentHelper } from "@server/models/helpers/DocumentHelper";
 import { ProsemirrorHelper } from "@server/models/helpers/ProsemirrorHelper";
+import TextBundleHelper from "@server/models/helpers/TextBundleHelper";
 import { authorize } from "@server/policies";
 import { presentPolicies, presentRevision } from "@server/presenters";
-import type { APIContext } from "@server/types";
+import type { Context } from "@server/types";
 import { RateLimiterStrategy } from "@server/utils/RateLimiter";
-import ZipHelper from "@server/utils/ZipHelper";
-import pagination from "../middlewares/pagination";
+import { streamZipResponse } from "@server/utils/koa";
+import pagination, { stableOrder } from "../middlewares/pagination";
 import * as T from "./schema";
 
 const router = new Router();
@@ -30,9 +30,9 @@ router.post(
   "revisions.info",
   auth(),
   validate(T.RevisionsInfoSchema),
-  async (ctx: APIContext<T.RevisionsInfoReq>) => {
+  async (ctx: Context<T.RevisionsInfoReq>) => {
     const { id, documentId } = ctx.input.body;
-    const { user } = ctx.state.auth;
+    const { user } = ctx.auth;
     let revision: Revision;
 
     if (id) {
@@ -40,17 +40,23 @@ router.post(
         rejectOnEmpty: true,
       });
 
-      const document = await Document.findByPk(revision.documentId, {
-        userId: user.id,
-      });
+      const document = await Document.findByPkWithCtx(
+        ctx,
+        revision.documentId,
+        {
+          includeContent: false,
+          includeViews: false,
+        }
+      );
       authorize(user, "listRevisions", document);
     } else if (documentId) {
-      const document = await Document.findByPk(documentId, {
-        userId: user.id,
+      const document = await Document.findByPkWithCtx(ctx, documentId, {
+        includeViews: false,
       });
       authorize(user, "listRevisions", document);
       revision = Revision.buildFromDocument(document);
-      revision.id = RevisionHelper.latestId(document.id);
+      // Sequelize ignores primary key assignment on built instances.
+      revision.setDataValue("id", RevisionHelper.latestId(document.id));
       revision.user = document.updatedBy;
     } else {
       throw ValidationError("Either id or documentId must be provided");
@@ -67,15 +73,16 @@ router.post(
   "revisions.update",
   auth(),
   validate(T.RevisionsUpdateSchema),
-  async (ctx: APIContext<T.RevisionsUpdateReq>) => {
+  async (ctx: Context<T.RevisionsUpdateReq>) => {
     const { id, name } = ctx.input.body;
-    const { user } = ctx.state.auth;
+    const { user } = ctx.auth;
 
     const revision = await Revision.findByPk(id, {
       rejectOnEmpty: true,
     });
-    const document = await Document.findByPk(revision.documentId, {
-      userId: user.id,
+    const document = await Document.findByPkWithCtx(ctx, revision.documentId, {
+      includeContent: false,
+      includeViews: false,
     });
     authorize(user, "update", document);
     authorize(user, "update", revision);
@@ -95,21 +102,22 @@ router.post(
   auth({ role: UserRole.Admin }),
   validate(T.RevisionsDeleteSchema),
   transaction(),
-  async (ctx: APIContext<T.RevisionsDeleteReq>) => {
+  async (ctx: Context<T.RevisionsDeleteReq>) => {
     const { id } = ctx.input.body;
-    const { user } = ctx.state.auth;
-    const { transaction } = ctx.state;
+    const { user } = ctx.auth;
+    const { transaction } = ctx;
 
     const revision = await Revision.findByPk(id, {
       rejectOnEmpty: true,
       transaction,
       lock: {
         of: Revision,
-        level: transaction.LOCK.UPDATE,
+        level: transaction.LOCK.NO_KEY_UPDATE,
       },
     });
-    const document = await Document.findByPk(revision.documentId, {
-      userId: user.id,
+    const document = await Document.findByPkWithCtx(ctx, revision.documentId, {
+      includeContent: false,
+      includeViews: false,
     });
     authorize(user, "read", document);
     authorize(user, "delete", revision);
@@ -127,23 +135,43 @@ router.post(
   rateLimiter(RateLimiterStrategy.TwentyFivePerMinute),
   auth(),
   validate(T.RevisionsExportSchema),
-  async (ctx: APIContext<T.RevisionsExportReq>) => {
+  async (ctx: Context<T.RevisionsExportReq>) => {
     const { id } = ctx.input.body;
-    const { user } = ctx.state.auth;
+    const { user } = ctx.auth;
     const accept = ctx.request.headers["accept"];
 
     const revision = await Revision.findByPk(id, {
       rejectOnEmpty: true,
     });
 
-    const document = await Document.findByPk(revision.documentId, {
-      userId: user.id,
+    const document = await Document.findByPkWithCtx(ctx, revision.documentId, {
       rejectOnEmpty: true,
+      includeContent: false,
+      includeViews: false,
     });
     authorize(user, "listRevisions", document);
+    authorize(user, "download", document);
+
+    if (accept?.includes(ExportContentType.Docx)) {
+      ctx.set("Content-Type", ExportContentType.Docx);
+      ctx.set(
+        "Content-Disposition",
+        contentDisposition(`${slugify(revision.title)}.docx`, {
+          type: "attachment",
+        })
+      );
+      ctx.body = await DocumentHelper.toDocx(revision, {
+        baseUrl: user.team.url,
+      });
+      return;
+    }
 
     let contentType: string;
     let content: string;
+
+    // A TextBundle is a directory of files, so unlike the other formats it has
+    // no self-contained single-file form to fall back to.
+    const isTextBundle = !!accept?.includes(ExportContentType.TextBundle);
 
     if (accept?.includes("text/html")) {
       contentType = "text/html";
@@ -155,12 +183,14 @@ router.post(
       throw IncorrectEditionError(
         "PDF export is not available in the community edition"
       );
-    } else if (accept?.includes("text/markdown")) {
+    } else if (isTextBundle || accept?.includes("text/markdown")) {
       contentType = "text/markdown";
-      content = await DocumentHelper.toMarkdown(revision);
+      content = await DocumentHelper.toMarkdown(revision, {
+        commonMark: true,
+      });
     } else {
       ctx.body = {
-        data: await DocumentHelper.toMarkdown(revision),
+        data: await DocumentHelper.toMarkdown(revision, { commonMark: true }),
       };
       return;
     }
@@ -183,6 +213,47 @@ router.post(
         })
       : [];
 
+    if (isTextBundle) {
+      const root = `${fileName}.${TextBundleHelper.bundleExtension}`;
+      const usedAssetNames = new Set<string>();
+
+      streamZipResponse(
+        ctx,
+        `${fileName}.${TextBundleHelper.packExtension}`,
+        (zip, signal) => {
+          for (const attachment of attachments) {
+            const reference = TextBundleHelper.assetPath(
+              attachment.name,
+              usedAssetNames
+            );
+            AttachmentHelper.addToArchive(
+              zip,
+              attachment,
+              path.join(root, reference),
+              signal
+            );
+
+            content = content.replace(
+              new RegExp(escapeRegExp(attachment.redirectUrl), "g"),
+              encodeURI(reference)
+            );
+          }
+
+          zip.addBuffer(
+            Buffer.from(TextBundleHelper.info(document, revision.id)),
+            path.join(root, TextBundleHelper.infoFileName),
+            { mtime: revision.updatedAt }
+          );
+          zip.addBuffer(
+            Buffer.from(content),
+            path.join(root, TextBundleHelper.textFileName),
+            { mtime: revision.updatedAt }
+          );
+        }
+      );
+      return;
+    }
+
     if (attachments.length === 0) {
       ctx.set("Content-Type", contentType);
       ctx.set(
@@ -195,51 +266,24 @@ router.post(
       return;
     }
 
-    const zip = new JSZip();
-
-    await Promise.all(
-      attachments.map(async (attachment) => {
+    streamZipResponse(ctx, `${fileName}.zip`, (zip, signal) => {
+      for (const attachment of attachments) {
         const location = path.join(
           "attachments",
           `${attachment.id}.${mime.extension(attachment.contentType)}`
         );
-        zip.file(
-          location,
-          new Promise<Buffer>((resolve) => {
-            attachment.buffer.then(resolve).catch((err) => {
-              Logger.warn(`Failed to read attachment from storage`, {
-                attachmentId: attachment.id,
-                teamId: attachment.teamId,
-                error: err.message,
-              });
-              resolve(Buffer.from(""));
-            });
-          }),
-          {
-            date: attachment.updatedAt,
-            createFolders: true,
-          }
-        );
+        AttachmentHelper.addToArchive(zip, attachment, location, signal);
 
         content = content.replace(
           new RegExp(escapeRegExp(attachment.redirectUrl), "g"),
           location
         );
-      })
-    );
+      }
 
-    zip.file(`${fileName}.${extension}`, content, {
-      date: revision.updatedAt,
+      zip.addBuffer(Buffer.from(content), `${fileName}.${extension}`, {
+        mtime: revision.updatedAt,
+      });
     });
-
-    ctx.set("Content-Type", "application/zip");
-    ctx.set(
-      "Content-Disposition",
-      contentDisposition(`${fileName}.zip`, {
-        type: "attachment",
-      })
-    );
-    ctx.body = zip.generateNodeStream(ZipHelper.defaultStreamOptions);
   }
 );
 
@@ -248,27 +292,40 @@ router.post(
   auth(),
   pagination(),
   validate(T.RevisionsListSchema),
-  async (ctx: APIContext<T.RevisionsListReq>) => {
+  async (ctx: Context<T.RevisionsListReq>) => {
     const { direction, documentId, sort } = ctx.input.body;
-    const { user } = ctx.state.auth;
+    const { user } = ctx.auth;
 
-    const document = await Document.findByPk(documentId, {
-      userId: user.id,
+    const document = await Document.findByPkWithCtx(ctx, documentId, {
       paranoid: false,
+      includeContent: false,
+      includeViews: false,
     });
     authorize(user, "listRevisions", document);
 
+    // History remains visible for a document in the trash,
+    // but only to those that could restore it.
+    if (document.deletedAt) {
+      authorize(user, "restore", document);
+    }
+
     const revisions = await Revision.findAll({
+      attributes: {
+        exclude: ["content", "text"],
+      },
       where: {
         documentId: document.id,
       },
-      order: [[sort, direction]],
+      order: stableOrder(sort, direction),
       offset: ctx.state.pagination.offset,
       limit: ctx.state.pagination.limit,
       paranoid: false,
     });
+
     const data = await Promise.all(
-      revisions.map((revision) => presentRevision(revision))
+      revisions.map((revision) =>
+        presentRevision(revision, { includeContent: false })
+      )
     );
 
     ctx.body = {

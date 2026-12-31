@@ -1,4 +1,4 @@
-import orderBy from "lodash/orderBy";
+import { orderBy } from "es-toolkit/compat";
 import { observer } from "mobx-react";
 import * as React from "react";
 import { useTranslation, Trans } from "react-i18next";
@@ -8,6 +8,7 @@ import styled, { useTheme } from "styled-components";
 import { s } from "@shared/styles";
 import { DocumentPermission } from "@shared/types";
 import type Document from "~/models/Document";
+import type User from "~/models/User";
 import type UserMembership from "~/models/UserMembership";
 import { GroupAvatar } from "~/components/Avatar";
 import InputMemberPermissionSelect from "~/components/InputMemberPermissionSelect";
@@ -41,7 +42,7 @@ function DocumentMemberList({ document, invitedInSession }: Props) {
   const theme = useTheme();
 
   const handleRemoveUser = React.useCallback(
-    async (item) => {
+    async (item: User) => {
       try {
         await userMemberships.delete({
           documentId: document.id,
@@ -65,12 +66,17 @@ function DocumentMemberList({ document, invitedInSession }: Props) {
   );
 
   const handleUpdateUser = React.useCallback(
-    async (userToUpdate, permission) => {
+    async (
+      userToUpdate: User,
+      permission: DocumentPermission,
+      owner: boolean
+    ) => {
       try {
         await userMemberships.create({
           documentId: document.id,
           userId: userToUpdate.id,
           permission,
+          owner,
         });
         toast.success(
           t(`Permissions for {{ userName }} updated`, {
@@ -84,8 +90,8 @@ function DocumentMemberList({ document, invitedInSession }: Props) {
     [t, userMemberships, document]
   );
 
-  // Order newly added users first during the current editing session, on reload members are
-  // ordered by name
+  // Order owners first, then newly added users during the current editing
+  // session, on reload members are ordered by name
   const members = React.useMemo(
     () =>
       orderBy(
@@ -95,11 +101,12 @@ function DocumentMemberList({ document, invitedInSession }: Props) {
           ).values()
         ),
         (memberUser) =>
+          (document.ownerIds.includes(memberUser.id) ? "0" : "1") +
           (invitedInSession.includes(memberUser.id) ? "_" : "") +
           memberUser.name.toLocaleLowerCase(),
         "asc"
       ),
-    [document.members, invitedInSession]
+    [document.members, document.ownerIds, invitedInSession]
   );
 
   const permissions = React.useMemo(
@@ -126,12 +133,19 @@ function DocumentMemberList({ document, invitedInSession }: Props) {
     [t]
   );
 
+  // Access inherited from a parent document cannot be removed here.
+  const inheritedPermissions = React.useMemo(
+    () => permissions.filter((p) => p.value !== EmptySelectValue),
+    [permissions]
+  );
+
   return (
     <>
       {Array.from(
         new Map(
           groupMemberships
             .inDocument(document.id)
+            .filter((membership) => membership.group)
             .map((membership) => [membership.group.id, membership])
         ).values()
       )
@@ -158,10 +172,7 @@ function DocumentMemberList({ document, invitedInSession }: Props) {
                 membership.sourceId ? (
                   <Trans>
                     Has access through{" "}
-                    <MaybeLink
-                      // @ts-expect-error to prop does not exist on React.Fragment
-                      to={membership.source?.document?.path ?? ""}
-                    >
+                    <MaybeLink to={membership.source?.document?.path ?? ""}>
                       parent
                     </MaybeLink>
                   </Trans>
@@ -178,7 +189,9 @@ function DocumentMemberList({ document, invitedInSession }: Props) {
               actions={
                 <div style={{ marginRight: -8 }}>
                   <InputMemberPermissionSelect
-                    permissions={permissions}
+                    permissions={
+                      membership.sourceId ? inheritedPermissions : permissions
+                    }
                     onChange={async (
                       permission: DocumentPermission | typeof EmptySelectValue
                     ) => {
@@ -208,10 +221,16 @@ function DocumentMemberList({ document, invitedInSession }: Props) {
           key={item.id}
           user={item}
           membership={item.getMembership(document)}
+          isOwner={document.ownerIds.includes(item.id)}
+          canBeOwner={
+            !!can.manageOwners &&
+            (item.isAdmin || item.isMember) &&
+            !item.isSuspended
+          }
           onRemove={() => handleRemoveUser(item)}
           onUpdate={
             can.manageUsers
-              ? (permission) => handleUpdateUser(item, permission)
+              ? (permission, owner) => handleUpdateUser(item, permission, owner)
               : undefined
           }
           onLeave={

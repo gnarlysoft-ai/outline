@@ -1,5 +1,6 @@
 import type { Next } from "koa";
-import capitalize from "lodash/capitalize";
+import { capitalize } from "es-toolkit/compat";
+import httpErrors from "http-errors";
 import type { UserRole } from "@shared/types";
 import { UserRoleHelper } from "@shared/utils/UserRoleHelper";
 import tracer, {
@@ -7,6 +8,7 @@ import tracer, {
   getRootSpanFromRequestContext,
 } from "@server/logging/tracer";
 import { User, Team, ApiKey, OAuthAuthentication } from "@server/models";
+import { optionalWrite } from "@server/storage/database";
 import type { AppContext } from "@server/types";
 import { AuthenticationType } from "@server/types";
 import { getUserForJWT } from "@server/utils/jwt";
@@ -16,14 +18,30 @@ import {
   UserSuspendedError,
 } from "../errors";
 
-type AuthenticationOptions = {
+type BaseAuthenticationOptions = {
   /** Role required to access the route. */
   role?: UserRole;
   /** Type of authentication required to access the route. */
   type?: AuthenticationType | AuthenticationType[];
-  /** Authentication is parsed, but optional. */
-  optional?: boolean;
+  /** Transports the token may be received from, defaults to all. */
+  transports?: AuthTransport[];
 };
+
+type AuthenticationOptions =
+  | (BaseAuthenticationOptions & {
+      /** Authentication is required. */
+      optional?: false;
+      skip?: never;
+    })
+  | (BaseAuthenticationOptions & {
+      /** Authentication is parsed, but optional. */
+      optional: true;
+      /**
+       * Returns true when the request is authorized by other means, in which
+       * case any credentials on the request are ignored rather than parsed.
+       */
+      skip?: (ctx: AppContext) => boolean;
+    });
 
 type AuthTransport = "cookie" | "header" | "body" | "query";
 
@@ -36,16 +54,20 @@ type AuthInput = {
 
 export default function auth(options: AuthenticationOptions = {}) {
   return async function authMiddleware(ctx: AppContext, next: Next) {
+    if (options.skip?.(ctx)) {
+      ctx.auth = {};
+      return next();
+    }
+
     try {
       const { type, token, user, service, scope } =
         await validateAuthentication(ctx, options);
 
-      await Promise.all([
-        user.updateActiveAt(ctx),
-        user.team?.updateActiveAt(),
-      ]);
+      await optionalWrite(() =>
+        Promise.all([user.updateActiveAt(ctx), user.team?.updateActiveAt()])
+      );
 
-      ctx.state.auth = {
+      ctx.auth = {
         user,
         token,
         type,
@@ -64,8 +86,10 @@ export default function auth(options: AuthenticationOptions = {}) {
         );
       }
     } catch (err) {
-      if (options.optional) {
-        ctx.state.auth = {};
+      // Credentials that are valid but insufficient are always surfaced,
+      // otherwise the request would be silently downgraded to anonymous.
+      if (options.optional && !(err instanceof httpErrors.Forbidden)) {
+        ctx.auth = {};
       } else {
         throw err;
       }
@@ -79,10 +103,18 @@ export default function auth(options: AuthenticationOptions = {}) {
  * Parses the authentication token from the request context.
  *
  * @param ctx The application context containing the request information.
+ * @param transports The transports to read the token from, defaults to all.
  * @returns An object containing the token and its transport method.
  */
-export function parseAuthentication(ctx: AppContext): AuthInput {
-  const authorizationHeader = ctx.request.get("authorization");
+export function parseAuthentication(
+  ctx: AppContext,
+  transports?: AuthTransport[]
+): AuthInput {
+  const isAllowed = (transport: AuthTransport) =>
+    !transports || transports.includes(transport);
+  const authorizationHeader = isAllowed("header")
+    ? ctx.request.get("authorization")
+    : undefined;
 
   if (authorizationHeader) {
     const parts = authorizationHeader.split(" ");
@@ -103,6 +135,7 @@ export function parseAuthentication(ctx: AppContext): AuthInput {
       );
     }
   } else if (
+    isAllowed("body") &&
     ctx.request.body &&
     typeof ctx.request.body === "object" &&
     "token" in ctx.request.body
@@ -111,12 +144,12 @@ export function parseAuthentication(ctx: AppContext): AuthInput {
       token: String(ctx.request.body.token),
       transport: "body",
     };
-  } else if (ctx.request.query?.token) {
+  } else if (isAllowed("query") && ctx.request.query?.token) {
     return {
       token: String(ctx.request.query.token),
       transport: "query",
     };
-  } else {
+  } else if (isAllowed("cookie")) {
     const accessToken = ctx.cookies.get("accessToken");
     if (accessToken) {
       return {
@@ -142,7 +175,7 @@ async function validateAuthentication(
   service?: string;
   scope?: string[];
 }> {
-  const { token, transport } = parseAuthentication(ctx);
+  const { token, transport } = parseAuthentication(ctx, options.transports);
 
   if (!token) {
     throw AuthenticationError("Authentication required");
@@ -177,7 +210,7 @@ async function validateAuthentication(
       throw AuthenticationError("Access token is expired");
     }
     if (!authentication.canAccess(ctx.originalUrl)) {
-      throw AuthenticationError(
+      throw AuthorizationError(
         "Access token does not have access to this resource"
       );
     }
@@ -196,7 +229,7 @@ async function validateAuthentication(
     }
 
     scope = authentication.scope;
-    await authentication.updateActiveAt();
+    await optionalWrite(authentication.updateActiveAt);
   } else if (ApiKey.match(token)) {
     if (transport === "cookie") {
       throw AuthenticationError("API key must not be passed in the cookie");
@@ -220,9 +253,7 @@ async function validateAuthentication(
     }
 
     if (!apiKey.canAccess(ctx.originalUrl)) {
-      throw AuthenticationError(
-        "API key does not have access to this resource"
-      );
+      throw AuthorizationError("API key does not have access to this resource");
     }
 
     user = await User.findByPk(apiKey.userId, {
@@ -240,8 +271,16 @@ async function validateAuthentication(
     }
 
     scope = apiKey.scope ?? ["*"];
-    await apiKey.updateActiveAt();
+    await optionalWrite(apiKey.updateActiveAt);
   } else {
+    // Session tokens are long-lived, so keep them out of transports that end up
+    // in browser history, referrers, and request logs.
+    if (transport !== "cookie" && transport !== "header") {
+      throw AuthenticationError(
+        "Session token must be passed in the cookie or Authorization header"
+      );
+    }
+
     type = AuthenticationType.APP;
     const result = await getUserForJWT(token);
     user = result.user;

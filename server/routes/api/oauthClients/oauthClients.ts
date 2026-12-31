@@ -1,7 +1,8 @@
-import Router from "koa-router";
+import Router from "@koa/router";
 import { Op } from "sequelize";
+import AuthenticationHelper from "@shared/helpers/AuthenticationHelper";
 import { UserRole } from "@shared/types";
-import { ValidationError } from "@server/errors";
+import { NotFoundError, ValidationError } from "@server/errors";
 import auth from "@server/middlewares/authentication";
 import { rateLimiter } from "@server/middlewares/rateLimiter";
 import { transaction } from "@server/middlewares/transaction";
@@ -13,20 +14,37 @@ import {
   presentOAuthClient,
   presentPublishedOAuthClient,
 } from "@server/presenters";
-import type { APIContext } from "@server/types";
+import type { Context } from "@server/types";
 import { RateLimiterStrategy } from "@server/utils/RateLimiter";
+import { ClientMetadataHelper } from "@server/utils/oauth/ClientMetadataHelper";
+import { OAuthHelper } from "@server/utils/oauth/OAuthHelper";
 import pagination from "../middlewares/pagination";
 import * as T from "./schema";
 
 const router = new Router();
+
+/**
+ * Whether the presented credential is scoped to manage OAuth clients. The
+ * user's ability is not sufficient on its own to receive a client secret, as a
+ * restricted credential must not be able to trade itself for a durable one.
+ *
+ * @param ctx The request context.
+ * @returns true if the credential's scope covers managing clients.
+ */
+function hasManageScope(ctx: Context) {
+  return AuthenticationHelper.canAccess(
+    "/api/oauthClients.update",
+    ctx.auth.scope ?? ["*"]
+  );
+}
 
 router.post(
   "oauthClients.list",
   auth({ role: UserRole.Admin }),
   pagination(),
   validate(T.OAuthClientsListSchema),
-  async (ctx: APIContext<T.OAuthClientsListReq>) => {
-    const { user } = ctx.state.auth;
+  async (ctx: Context<T.OAuthClientsListReq>) => {
+    const { user } = ctx.auth;
     const where = {
       teamId: user.teamId,
       createdById: {
@@ -49,7 +67,9 @@ router.post(
       pagination: { ...ctx.state.pagination, total },
       data: oauthClients.map((oauthClient) =>
         can(user, "update", oauthClient)
-          ? presentOAuthClient(oauthClient)
+          ? presentOAuthClient(oauthClient, {
+              includeSecret: hasManageScope(ctx),
+            })
           : presentPublishedOAuthClient(oauthClient)
       ),
       policies: presentPolicies(user, oauthClients),
@@ -58,19 +78,28 @@ router.post(
 );
 router.post(
   "oauthClients.info",
+  rateLimiter(RateLimiterStrategy.OneHundredPerHour),
   auth(),
   validate(T.OAuthClientsInfoSchema),
-  async (ctx: APIContext<T.OAuthClientsInfoReq>) => {
+  async (ctx: Context<T.OAuthClientsInfoReq>) => {
     const { id, clientId, redirectUri } = ctx.input.body;
-    const { user } = ctx.state.auth;
+    const { user } = ctx.auth;
 
-    const oauthClient = await OAuthClient.findOne({
-      where: clientId ? { clientId } : { id },
-      rejectOnEmpty: true,
-    });
+    const oauthClient = clientId
+      ? await ClientMetadataHelper.findOrFetchByClientId(clientId, user.team)
+      : await OAuthClient.findByPk(id);
+    if (!oauthClient) {
+      throw NotFoundError();
+    }
     authorize(user, "read", oauthClient);
 
-    if (redirectUri && !oauthClient.redirectUris.includes(redirectUri)) {
+    if (
+      redirectUri &&
+      !OAuthHelper.isRegisteredRedirectUri(
+        oauthClient.redirectUris,
+        redirectUri
+      )
+    ) {
       throw ValidationError("redirect_uri is invalid");
     }
 
@@ -79,7 +108,9 @@ router.post(
 
     ctx.body = {
       data: canUpdate
-        ? presentOAuthClient(oauthClient)
+        ? presentOAuthClient(oauthClient, {
+            includeSecret: hasManageScope(ctx),
+          })
         : presentPublishedOAuthClient(oauthClient),
       policies: isInternalApp ? presentPolicies(user, [oauthClient]) : [],
     };
@@ -92,9 +123,9 @@ router.post(
   auth({ role: UserRole.Admin }),
   validate(T.OAuthClientsCreateSchema),
   transaction(),
-  async (ctx: APIContext<T.OAuthClientsCreateReq>) => {
+  async (ctx: Context<T.OAuthClientsCreateReq>) => {
     const input = ctx.input.body;
-    const { user } = ctx.state.auth;
+    const { user } = ctx.auth;
 
     authorize(user, "createOAuthClient", user.team);
 
@@ -105,7 +136,7 @@ router.post(
     });
 
     ctx.body = {
-      data: presentOAuthClient(oauthClient),
+      data: presentOAuthClient(oauthClient, { includeSecret: true }),
       policies: presentPolicies(user, [oauthClient]),
     };
   }
@@ -116,22 +147,24 @@ router.post(
   auth({ role: UserRole.Admin }),
   validate(T.OAuthClientsUpdateSchema),
   transaction(),
-  async (ctx: APIContext<T.OAuthClientsUpdateReq>) => {
+  async (ctx: Context<T.OAuthClientsUpdateReq>) => {
     const { id, ...input } = ctx.input.body;
-    const { user } = ctx.state.auth;
-    const { transaction } = ctx.state;
+    const { user } = ctx.auth;
+    const { transaction } = ctx;
 
     const oauthClient = await OAuthClient.findByPk(id, {
       transaction,
-      lock: transaction.LOCK.UPDATE,
+      lock: transaction.LOCK.NO_KEY_UPDATE,
       rejectOnEmpty: true,
     });
     authorize(user, "update", oauthClient);
 
-    await oauthClient.updateWithCtx(ctx, input);
+    await oauthClient.updateWithCtx(ctx, input, {
+      data: { name: input.name ?? oauthClient.name },
+    });
 
     ctx.body = {
-      data: presentOAuthClient(oauthClient),
+      data: presentOAuthClient(oauthClient, { includeSecret: true }),
       policies: presentPolicies(user, [oauthClient]),
     };
   }
@@ -143,23 +176,25 @@ router.post(
   auth({ role: UserRole.Admin }),
   validate(T.OAuthClientsRotateSecretSchema),
   transaction(),
-  async (ctx: APIContext<T.OAuthClientsRotateSecretReq>) => {
+  async (ctx: Context<T.OAuthClientsRotateSecretReq>) => {
     const { id } = ctx.input.body;
-    const { user } = ctx.state.auth;
-    const { transaction } = ctx.state;
+    const { user } = ctx.auth;
+    const { transaction } = ctx;
 
     const oauthClient = await OAuthClient.findByPk(id, {
       transaction,
-      lock: transaction.LOCK.UPDATE,
+      lock: transaction.LOCK.NO_KEY_UPDATE,
       rejectOnEmpty: true,
     });
     authorize(user, "update", oauthClient);
 
     oauthClient.rotateClientSecret();
-    await oauthClient.saveWithCtx(ctx);
+    await oauthClient.saveWithCtx(ctx, undefined, {
+      data: { name: oauthClient.name, secretRotated: true },
+    });
 
     ctx.body = {
-      data: presentOAuthClient(oauthClient),
+      data: presentOAuthClient(oauthClient, { includeSecret: true }),
       policies: presentPolicies(user, [oauthClient]),
     };
   }
@@ -170,19 +205,21 @@ router.post(
   auth({ role: UserRole.Admin }),
   validate(T.OAuthClientsDeleteSchema),
   transaction(),
-  async (ctx: APIContext<T.OAuthClientsDeleteReq>) => {
+  async (ctx: Context<T.OAuthClientsDeleteReq>) => {
     const { id } = ctx.input.body as { id: string };
-    const { user } = ctx.state.auth;
-    const { transaction } = ctx.state;
+    const { user } = ctx.auth;
+    const { transaction } = ctx;
 
     const oauthClient = await OAuthClient.findByPk(id, {
       transaction,
-      lock: transaction.LOCK.UPDATE,
+      lock: transaction.LOCK.NO_KEY_UPDATE,
       rejectOnEmpty: true,
     });
     authorize(user, "delete", oauthClient);
 
-    await oauthClient.destroyWithCtx(ctx);
+    await oauthClient.destroyWithCtx(ctx, {
+      data: { name: oauthClient.name },
+    });
 
     ctx.body = {
       success: true,

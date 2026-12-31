@@ -2,13 +2,16 @@ import * as React from "react";
 import { NotificationEventType, TeamPreference } from "@shared/types";
 import { Day } from "@shared/utils/time";
 import type { Collection } from "@server/models";
-import { Document, Revision } from "@server/models";
+import { Document, Revision, User } from "@server/models";
 import { DocumentHelper } from "@server/models/helpers/DocumentHelper";
 import HTMLHelper from "@server/models/helpers/HTMLHelper";
+import NotificationHelper from "@server/models/helpers/NotificationHelper";
 import NotificationSettingsHelper from "@server/models/helpers/NotificationSettingsHelper";
+import { diffSnippet, leadingSnippet } from "@server/emails/snippets";
 import SubscriptionHelper from "@server/models/helpers/SubscriptionHelper";
 import { can } from "@server/policies";
 import { CacheHelper } from "@server/utils/CacheHelper";
+import { canUserAccessDocument } from "@server/utils/permissions";
 import type { EmailProps } from "./BaseEmail";
 import BaseEmail, { EmailMessageCategory } from "./BaseEmail";
 import Body from "./components/Body";
@@ -24,6 +27,7 @@ type InputProps = EmailProps & {
   userId: string;
   documentId: string;
   revisionId?: string;
+  actorId?: string;
   actorName: string;
   eventType:
     | NotificationEventType.PublishDocument
@@ -36,6 +40,10 @@ type BeforeSend = {
   collection: Collection | null;
   unsubscribeUrl: string;
   body: string | undefined;
+  /** Names of everyone who contributed to the revision, actor first. */
+  actorNames: string;
+  /** The number of contributors named in actorNames. */
+  actorCount: number;
 };
 
 type Props = InputProps & BeforeSend;
@@ -54,39 +62,71 @@ export default class DocumentPublishedOrUpdatedEmail extends BaseEmail<
 
   protected async beforeSend(props: InputProps) {
     const { documentId, revisionId } = props;
-    const document = await Document.unscoped().findByPk(documentId, {
-      includeState: true,
-    });
-    if (!document) {
+    const [document, recipient] = await Promise.all([
+      Document.unscoped().findByPk(documentId, {
+        includeState: true,
+      }),
+      User.findByPk(props.userId),
+    ]);
+    if (!document || !recipient) {
       return false;
     }
 
-    const [collection, team] = await Promise.all([
+    // Access may have been revoked since the notification was created.
+    if (!(await canUserAccessDocument(recipient, document.id))) {
+      return false;
+    }
+
+    const [collection, team, revision] = await Promise.all([
       document.$get("collection"),
       document.$get("team"),
+      revisionId ? Revision.findByPk(revisionId) : null,
     ]);
 
+    // The user may have unsubscribed from the collection since the notification was created.
+    if (
+      collection &&
+      props.eventType === NotificationEventType.PublishDocument &&
+      (
+        await NotificationHelper.getUsersUnsubscribedFromCollection(
+          collection.id,
+          recipient.id
+        )
+      ).length
+    ) {
+      return false;
+    }
+
     let body;
-    if (revisionId && team?.getPreference(TeamPreference.PreviewsInEmails)) {
+    if (revision && team?.getPreference(TeamPreference.PreviewsInEmails)) {
       body = await CacheHelper.getDataOrSet<string>(
-        `diff:${revisionId}`,
+        `diff:${revision.id}`,
         async () => {
           // generate the diff html for the email
-          const revision = await Revision.findByPk(revisionId);
+          const before = await revision.before();
+          const content = await diffSnippet(before, revision, {
+            includeTitle: false,
+            centered: false,
+            signedUrls: 4 * Day.seconds,
+            baseUrl: props.teamUrl,
+          });
 
-          if (revision) {
-            const before = await revision.before();
-            const content = await DocumentHelper.toEmailDiff(before, revision, {
-              includeTitle: false,
-              centered: false,
-              signedUrls: 4 * Day.seconds,
-              baseUrl: props.teamUrl,
-            });
-
-            // inline all css so that it works in as many email providers as possible.
-            return content ? await HTMLHelper.inlineCSS(content) : undefined;
-          }
-          return;
+          // inline all css so that it works in as many email providers as possible.
+          return content ? await HTMLHelper.inlineCSS(content) : undefined;
+        },
+        30,
+        10000
+      );
+    } else if (
+      team &&
+      props.eventType === NotificationEventType.PublishDocument &&
+      team.getPreference(TeamPreference.PreviewsInEmails)
+    ) {
+      body = await CacheHelper.getDataOrSet<string>(
+        `preview:${document.id}:${document.updatedAt.getTime()}`,
+        async () => {
+          const node = leadingSnippet(DocumentHelper.toProsemirror(document));
+          return node ? await this.htmlForData(team, node) : undefined;
         },
         30,
         10000
@@ -97,6 +137,7 @@ export default class DocumentPublishedOrUpdatedEmail extends BaseEmail<
       document,
       collection,
       body,
+      ...(await this.actorNames(props, revision)),
       unsubscribeUrl: this.unsubscribeUrl(props),
     };
   }
@@ -118,14 +159,15 @@ export default class DocumentPublishedOrUpdatedEmail extends BaseEmail<
 
   protected subject({ document, eventType }: Props) {
     return this.t(`“{{ documentTitle }}” {{ eventName }}`, {
-      documentTitle: document.titleWithDefault,
+      documentTitle: document.displayTitle,
       eventName: this.eventName(eventType),
     });
   }
 
-  protected preview({ actorName, eventType }: Props): string {
+  protected preview({ actorNames, actorCount, eventType }: Props): string {
     return this.t("{{ actorName }} {{ eventName }} a document", {
-      actorName,
+      actorName: actorNames,
+      count: actorCount,
       eventName: this.eventName(eventType),
     });
   }
@@ -144,7 +186,8 @@ export default class DocumentPublishedOrUpdatedEmail extends BaseEmail<
   }
 
   protected renderAsText({
-    actorName,
+    actorNames,
+    actorCount,
     teamUrl,
     document,
     collection,
@@ -153,9 +196,9 @@ export default class DocumentPublishedOrUpdatedEmail extends BaseEmail<
     const eventName = this.eventName(eventType);
 
     return `
-${this.t(`"{{ documentTitle }}" {{ eventName }}`, { documentTitle: document.titleWithDefault, eventName })}
+${this.t("“{{ documentTitle }}” {{ eventName }}", { documentTitle: document.displayTitle, eventName })}
 
-${this.t(`{{ actorName }} {{ eventName }} the document "{{ documentTitle }}"`, { actorName, eventName, documentTitle: document.titleWithDefault })}${
+${this.t("{{ actorName }} {{ eventName }} the document “{{ documentTitle }}”", { actorName: actorNames, count: actorCount, eventName, documentTitle: document.displayTitle })}${
       collection?.name
         ? `, ${this.t("in the {{ collectionName }} collection", { collectionName: collection.name })}`
         : ""
@@ -168,7 +211,8 @@ ${this.t("Open Document")}: ${teamUrl}${document.url}
   protected render(props: Props) {
     const {
       document,
-      actorName,
+      actorNames,
+      actorCount,
       collection,
       eventType,
       teamUrl,
@@ -188,16 +232,17 @@ ${this.t("Open Document")}: ${teamUrl}${document.url}
         <Body>
           <Heading>
             {this.t(`“{{ documentTitle }}” {{ eventName }}`, {
-              documentTitle: document.titleWithDefault,
+              documentTitle: document.displayTitle,
               eventName,
             })}
           </Heading>
           <p>
             {this.t("{{ actorName }} {{ eventName }} the document", {
-              actorName,
+              actorName: actorNames,
+              count: actorCount,
               eventName,
             })}{" "}
-            <a href={documentLink}>{document.titleWithDefault}</a>
+            <a href={documentLink}>{document.displayTitle}</a>
             {collection?.name ? (
               <>
                 ,{" "}
@@ -236,8 +281,49 @@ ${this.t("Open Document")}: ${teamUrl}${document.url}
           >
             {this.t("Unsubscribe from this doc")}
           </Link>
+          {collection && (
+            <Link
+              href={SubscriptionHelper.collectionUnsubscribeUrl(
+                props.userId,
+                collection.id
+              )}
+            >
+              {this.t("Unsubscribe from this collection")}
+            </Link>
+          )}
         </Footer>
       </EmailTemplate>
     );
+  }
+
+  /**
+   * Returns the names of everyone who contributed to an update, with the actor
+   * first, joined into a single string.
+   *
+   * @param props The email props.
+   * @param revision The revision that triggered the email, if any.
+   * @returns The joined names and the number of contributors.
+   */
+  private async actorNames(
+    { actorId, actorName, eventType }: InputProps,
+    revision: Revision | null
+  ) {
+    if (
+      !actorId ||
+      !revision ||
+      eventType !== NotificationEventType.UpdateDocument
+    ) {
+      return { actorNames: actorName, actorCount: 1 };
+    }
+
+    const collaborators = await revision.collaborators;
+    const names = [
+      actorName,
+      ...collaborators
+        .filter((user) => user && user.id !== actorId)
+        .map((user) => user.name),
+    ];
+
+    return { actorNames: this.formatList(names), actorCount: names.length };
   }
 }

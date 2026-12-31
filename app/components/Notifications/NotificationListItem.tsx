@@ -1,26 +1,29 @@
 import { toJS } from "mobx";
 import { observer } from "mobx-react";
+import { ArchiveIcon, DownloadIcon, WarningIcon } from "outline-icons";
 import * as React from "react";
 import { useTranslation } from "react-i18next";
 import { Link } from "react-router-dom";
-import styled from "styled-components";
+import styled, { useTheme } from "styled-components";
 import { s, hover, truncateMultiline } from "@shared/styles";
+import { FileOperationState, NotificationEventType } from "@shared/types";
 import type Notification from "~/models/Notification";
 import useStores from "~/hooks/useStores";
 import { Avatar, AvatarSize, AvatarVariant } from "../Avatar";
+import Button from "../Button";
 import Flex from "../Flex";
 import Text from "../Text";
 import Time from "../Time";
 import { UnreadBadge } from "../UnreadBadge";
-import lazyWithRetry from "~/utils/lazyWithRetry";
+import lazyWithRetry from "@shared/utils/lazyWithRetry";
 import { ContextMenu } from "../Menu/ContextMenu";
-import { createActionWithChildren } from "~/actions";
 import {
-  notificationMarkRead,
-  notificationMarkUnread,
-  notificationArchive,
+  notificationMarkReadActionFactory,
+  notificationMarkUnreadActionFactory,
+  notificationArchiveActionFactory,
 } from "~/actions/definitions/notifications";
-import { NotificationSection } from "~/actions/sections";
+import { useMenuAction } from "~/hooks/useMenuAction";
+import AccessRequestActions from "./AccessRequestActions";
 
 const CommentEditor = lazyWithRetry(
   () => import("~/scenes/Document/components/Comments/CommentEditor")
@@ -37,6 +40,13 @@ function NotificationListItem({ notification, onNavigate }: Props) {
   const collectionId = notification.document?.collectionId;
   const collection = collectionId ? collections.get(collectionId) : undefined;
 
+  const isAccessRequestPending =
+    notification.event === NotificationEventType.RequestDocumentAccess &&
+    notification.accessRequestStatus === "pending";
+
+  const isExport = notification.event === NotificationEventType.ExportCompleted;
+  const { fileOperation, downloadUrl } = notification;
+
   const handleClick: React.MouseEventHandler<HTMLAnchorElement> = (event) => {
     if (event.altKey) {
       event.preventDefault();
@@ -45,46 +55,69 @@ function NotificationListItem({ notification, onNavigate }: Props) {
       return;
     }
 
+    if (downloadUrl) {
+      event.preventDefault();
+      window.open(downloadUrl, "_blank");
+    }
+
     void notification.markAsRead();
 
     onNavigate();
   };
 
-  const menuAction = React.useMemo(
-    () =>
-      createActionWithChildren({
-        name: ({ t }) => t("Notification options"),
-        section: NotificationSection,
-        children: [
-          notificationMarkRead(notification),
-          notificationMarkUnread(notification),
-          notificationArchive(notification),
-        ],
-      }),
+  const actions = React.useMemo(
+    () => [
+      notificationMarkReadActionFactory(notification),
+      notificationMarkUnreadActionFactory(notification),
+      notificationArchiveActionFactory(notification),
+    ],
     [notification]
+  );
+  const menuAction = useMenuAction(actions);
+  const commentData = React.useMemo(
+    () => toJS(notification.comment?.data),
+    [notification.comment?.data]
   );
 
   return (
     <ContextMenu action={menuAction} ariaLabel={t("Notification options")}>
       <StyledLink to={notification.path ?? ""} onClick={handleClick}>
         <Container gap={8} $unread={!notification.viewedAt}>
-          <StyledAvatar model={notification.actor} />
+          {isExport ? (
+            <ExportIcon state={fileOperation?.state} />
+          ) : (
+            <StyledAvatar model={notification.actor} />
+          )}
           <Flex column>
-            <Text as="div" size="small">
-              <Text weight="bold">
-                {notification.actor?.name ?? t("Unknown")}
-              </Text>{" "}
-              {notification.eventText(t)}{" "}
-              <Text weight="bold">{notification.subject}</Text>
-            </Text>
+            {isExport ? (
+              <Text as="div" size="small">
+                <Text weight="bold">{notification.subject(t)}</Text>{" "}
+                {notification.eventText(t)}
+              </Text>
+            ) : (
+              <Text as="div" size="small">
+                <Text weight="bold">
+                  {notification.actor?.name ?? t("Unknown")}
+                </Text>{" "}
+                {notification.eventText(t)}{" "}
+                <Text weight="bold">{notification.subject(t)}</Text>
+              </Text>
+            )}
             <Text type="tertiary" size="xsmall">
               <Time dateTime={notification.createdAt} addSuffix />{" "}
-              {collection && <>&middot; {collection.name}</>}
+              {collection && <>&middot; {collection.displayName} </>}
+              {fileOperation && <>&middot; {fileOperation.formatLabel}</>}
             </Text>
-            {notification.comment && (
-              <StyledCommentEditor
-                defaultValue={toJS(notification.comment.data)}
-              />
+            {downloadUrl && (
+              <DownloadButton forwardedAs="span" aria-hidden neutral>
+                {t("Download")}
+              </DownloadButton>
+            )}
+            {commentData && (
+              <StyledCommentEditor value={commentData} readOnly />
+            )}
+            {isAccessRequestPending && (
+              <AccessRequestActions notification={notification} />
             )}
           </Flex>
           {notification.viewedAt ? null : <UnreadBadge />}
@@ -93,6 +126,48 @@ function NotificationListItem({ notification, onNavigate }: Props) {
     </ContextMenu>
   );
 }
+
+/**
+ * An icon that shows the state of the export in an export notification.
+ */
+function ExportIcon({ state }: { state?: FileOperationState }) {
+  const theme = useTheme();
+
+  if (state === FileOperationState.Complete) {
+    return (
+      <IconWrapper>
+        <DownloadIcon color={theme.textSecondary} />
+      </IconWrapper>
+    );
+  }
+
+  if (state === FileOperationState.Error) {
+    return (
+      <IconWrapper>
+        <WarningIcon color={theme.danger} />
+      </IconWrapper>
+    );
+  }
+
+  return (
+    <IconWrapper>
+      <ArchiveIcon color={theme.textTertiary} />
+    </IconWrapper>
+  );
+}
+
+const IconWrapper = styled.div`
+  flex-shrink: 0;
+  width: ${AvatarSize.Medium}px;
+  height: ${AvatarSize.Medium}px;
+  margin-top: 4px;
+`;
+
+// A visual cue only, as a click anywhere on the row downloads the export.
+const DownloadButton = styled(Button)`
+  align-self: flex-start;
+  margin-top: 8px;
+`;
 
 const StyledLink = styled(Link)`
   display: block;
@@ -117,11 +192,12 @@ const StyledAvatar = styled(Avatar).attrs({
 
 const Container = styled(Flex)<{ $unread: boolean }>`
   position: relative;
-  padding: 8px 12px;
-  padding-right: 40px;
+  padding-block: 8px;
+  padding-inline: 12px 40px;
   border-radius: 4px;
 
   ${StyledLink}[data-state=open] &,
+  &:has([data-state="open"]),
   &:${hover},
   &:active {
     background: ${s("listItemHoverBackground")};

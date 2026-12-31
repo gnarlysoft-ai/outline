@@ -4,6 +4,8 @@ A fork of [Outline](https://github.com/outline/outline) packaged for one-shot
 deployment to AWS, with a few opinionated additions on top of upstream:
 
 - **First-class Excalidraw editor** — draw diagrams inline, no external hosting
+- **Live HTML blocks** — interactive HTML pages inside a document, in a locked
+  frame ([docs/live-html.md](docs/live-html.md))
 - **Azure / Microsoft 365 SSO** — configured via CloudFormation parameters
 - **AWS CDK + CloudFormation infra** — ECS Fargate, RDS Postgres, ElastiCache
   Redis, S3, ALB, ACM, Route 53

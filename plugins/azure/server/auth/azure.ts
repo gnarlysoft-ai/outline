@@ -1,26 +1,32 @@
 import passport from "@outlinewiki/koa-passport";
 import { Strategy as AzureStrategy } from "@outlinewiki/passport-azure-ad-oauth2";
 import jwt from "jsonwebtoken";
-import type { Context } from "koa";
-import Router from "koa-router";
+import type { Request } from "koa";
+import Router from "@koa/router";
 import type { Profile } from "passport";
+import { toError } from "@shared/utils/error";
 import { slugifyDomain } from "@shared/utils/domains";
 import { parseEmail } from "@shared/utils/email";
 import accountProvisioner from "@server/commands/accountProvisioner";
-import { MicrosoftGraphError } from "@server/errors";
 import passportMiddleware from "@server/middlewares/passport";
 import type { User } from "@server/models";
-import type { AuthenticationResult } from "@server/types";
+import type { AuthenticationResult, AppContext } from "@server/types";
 import {
   StateStore,
   request,
   getTeamFromContext,
   getClientFromOAuthState,
   getUserFromOAuthState,
+  startOAuthFlow,
+  withProxyAgent,
 } from "@server/utils/passport";
 import config from "../../plugin.json";
 import env from "../env";
-import { createContext } from "@server/context";
+import { withUser } from "@server/context";
+import UploadUserAvatarTask from "@server/queues/tasks/UploadUserAvatarTask";
+import { UserFlag } from "@server/models/User";
+import { getEmailVerified } from "./getEmailVerified";
+import { MicrosoftGraphError } from "../errors";
 
 const router = new Router();
 const scopes: string[] = [];
@@ -35,12 +41,12 @@ if (env.AZURE_CLIENT_ID && env.AZURE_CLIENT_SECRET) {
       tenant: env.AZURE_TENANT_ID ? env.AZURE_TENANT_ID : undefined,
       passReqToCallback: true,
       resource: env.AZURE_RESOURCE_APP_ID,
-      // @ts-expect-error StateStore
+      // @ts-expect-error Strategy typings target Express and do not match koa-passport usage
       store: new StateStore(),
       scope: scopes,
     },
     async function (
-      context: Context,
+      req: Request,
       accessToken: string,
       refreshToken: string,
       params: { expires_in: number; id_token: string },
@@ -51,6 +57,7 @@ if (env.AZURE_CLIENT_ID && env.AZURE_CLIENT_SECRET) {
         result?: AuthenticationResult
       ) => void
     ) {
+      const context: AppContext = req.ctx;
       try {
         // see docs for what the fields in profile represent here:
         // https://docs.microsoft.com/en-us/azure/active-directory/develop/access-tokens
@@ -83,12 +90,6 @@ if (env.AZURE_CLIENT_ID && env.AZURE_CLIENT_SECRET) {
 
         const organization = organizationResponse.value[0];
 
-        // The JWT picture claim is typically empty for Azure AD. The Graph
-        // photo endpoint returns binary that would need to be uploaded to S3
-        // first (the DB column only accepts URLs). For now, fall back to the
-        // JWT claim which will be undefined for most users.
-        const avatarUrl = profile.picture;
-
         // Note: userPrincipalName is last here for backwards compatibility with
         // previous versions of Outline that did not include it.
         const email =
@@ -105,17 +106,23 @@ if (env.AZURE_CLIENT_ID && env.AZURE_CLIENT_SECRET) {
         const team = await getTeamFromContext(context);
         const client = getClientFromOAuthState(context);
         const user =
-          context.state?.auth?.user ?? (await getUserFromOAuthState(context));
+          context.auth?.user ?? (await getUserFromOAuthState(context));
+
+        const emailVerified = getEmailVerified(
+          email,
+          {
+            email: profile.email,
+            xms_edov: profile.xms_edov,
+            email_verified: profile.email_verified,
+          },
+          profileResponse.userPrincipalName
+        );
 
         const domain = parseEmail(email).domain;
         const subdomain = slugifyDomain(domain);
 
         const teamName = organization.displayName;
-        const ctx = createContext({
-          ip: context.ip,
-          user,
-          authType: context.state?.auth?.type,
-        });
+        const ctx = withUser(context, user);
         const result = await accountProvisioner(ctx, {
           team: {
             teamId: team?.id,
@@ -126,7 +133,8 @@ if (env.AZURE_CLIENT_ID && env.AZURE_CLIENT_SECRET) {
           user: {
             name: profile.name,
             email,
-            avatarUrl,
+            emailVerified,
+            avatarUrl: profile.picture,
           },
           authenticationProvider: {
             name: config.id,
@@ -140,15 +148,30 @@ if (env.AZURE_CLIENT_ID && env.AZURE_CLIENT_SECRET) {
             scopes,
           },
         });
+        // Entra ID does not include the photo in the token, so it is loaded
+        // from Graph in the background when the user has no avatar yet.
+        if (
+          result.authentication &&
+          !result.user.avatarUrl &&
+          !result.user.getFlag(UserFlag.AvatarUpdated)
+        ) {
+          await new UploadUserAvatarTask().schedule({
+            userId: result.user.id,
+            avatarUrl: "https://graph.microsoft.com/v1.0/me/photo/$value",
+            userAuthenticationId: result.authentication.id,
+          });
+        }
+
         return done(null, result.user, { ...result, client });
       } catch (err) {
-        return done(err, null);
+        return done(toError(err), null);
       }
     }
   );
-  passport.use(strategy);
+  passport.use(withProxyAgent(strategy));
   router.get(
     config.id,
+    startOAuthFlow,
     passport.authenticate(config.id, { prompt: "select_account" })
   );
   router.get(`${config.id}.callback`, passportMiddleware(config.id));

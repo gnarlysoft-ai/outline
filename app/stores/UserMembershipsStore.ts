@@ -1,12 +1,13 @@
 import invariant from "invariant";
-import { action, runInAction, computed } from "mobx";
+import { makeObservable, override, runInAction } from "mobx";
 import UserMembership from "~/models/UserMembership";
 import type { PaginationParams } from "~/types";
 import { client } from "~/utils/ApiClient";
+import IndexedStore from "./base/IndexedStore";
 import type RootStore from "./RootStore";
-import Store, { PAGINATION_SYMBOL, RPCAction } from "./base/Store";
+import { RPCAction } from "./base/Store";
 
-export default class UserMembershipsStore extends Store<UserMembership> {
+export default class UserMembershipsStore extends IndexedStore<UserMembership> {
   actions = [
     RPCAction.List,
     RPCAction.Create,
@@ -14,92 +15,77 @@ export default class UserMembershipsStore extends Store<UserMembership> {
     RPCAction.Update,
   ];
 
+  responseKey = "memberships";
+
   constructor(rootStore: RootStore) {
     super(rootStore, UserMembership);
+    makeObservable(this);
   }
 
-  @action
-  fetchPage = async (
-    params?: PaginationParams | undefined
-  ): Promise<UserMembership[]> => {
-    this.isFetching = true;
+  /**
+   * Remove a membership, and the access that it granted.
+   *
+   * @param id the ID of the membership to remove.
+   */
+  @override
+  remove(id: string, options?: { permanent?: boolean }): void {
+    super.remove(id, options);
+    this.rootStore.policies.removeForMembership(id);
+  }
 
-    try {
-      const res = await client.post(`/userMemberships.list`, params);
-      invariant(res?.data, "Data not available");
+  fetchPage = this.listFetch("/userMemberships.list", {}, () => [
+    this.rootStore.documents,
+  ]);
 
-      return runInAction(`UserMembershipsStore#fetchPage`, () => {
-        res.data.documents.forEach(this.rootStore.documents.add);
-        this.addPolicies(res.policies);
-        this.isLoaded = true;
-        return res.data.memberships.map(this.add);
-      });
-    } finally {
-      this.isFetching = false;
-    }
-  };
+  fetchDocumentMemberships = this.listFetch<PaginationParams & { id: string }>(
+    "/documents.memberships",
+    {},
+    () => [this.rootStore.users]
+  );
 
-  @action
-  fetchDocumentMemberships = async (
-    params: (PaginationParams & { id: string }) | undefined
-  ): Promise<UserMembership[]> => {
-    this.isFetching = true;
-
-    try {
-      const res = await client.post(`/documents.memberships`, params);
-      invariant(res?.data, "Data not available");
-
-      return runInAction(`MembershipsStore#fetchDocmentMemberships`, () => {
-        res.data.users.forEach(this.rootStore.users.add);
-
-        const response = res.data.memberships.map(this.add);
-        this.isLoaded = true;
-
-        response[PAGINATION_SYMBOL] = res.pagination;
-        return response;
-      });
-    } finally {
-      this.isFetching = false;
-    }
-  };
-
-  @action
-  async create({ documentId, userId, permission }: Partial<UserMembership>) {
+  @override
+  async create({
+    documentId,
+    userId,
+    permission,
+    owner,
+    notify,
+  }: Partial<UserMembership> & { owner?: boolean; notify?: boolean }) {
     const res = await client.post("/documents.add_user", {
       id: documentId,
       userId,
       permission,
+      owner,
+      notify,
     });
 
-    return runInAction(`UserMembershipsStore#create`, () => {
+    return runInAction(() => {
       invariant(res?.data, "Membership data should be available");
       res.data.users.forEach(this.rootStore.users.add);
+      res.data.documents?.forEach(this.rootStore.documents.add);
 
       const memberships = res.data.memberships.map(this.add);
       return memberships[0];
     });
   }
 
-  @action
+  @override
   async delete({ documentId, userId }: UserMembership) {
     await client.post("/documents.remove_user", {
       id: documentId,
       userId,
     });
     this.removeAll({ userId, documentId });
-  }
 
-  @computed
-  get orderedData(): UserMembership[] {
-    const memberships = Array.from(this.data.values());
-
-    return memberships.sort((a, b) => {
-      if (a.index === b.index) {
-        return a.updatedAt > b.updatedAt ? -1 : 1;
-      }
-
-      return a.index < b.index ? -1 : 1;
-    });
+    // Removing access also removes the user from the owners on the server.
+    const document = documentId
+      ? this.rootStore.documents.get(documentId)
+      : undefined;
+    if (document?.ownerIds.includes(userId)) {
+      document.updateData({
+        ownerIds: document.ownerIds.filter((id) => id !== userId),
+      });
+    }
   }
 
   /**

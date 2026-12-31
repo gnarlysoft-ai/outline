@@ -1,3 +1,4 @@
+import { toError } from "@shared/utils/error";
 import type { IssueSource } from "@shared/schema";
 import { IntegrationService, type IntegrationType } from "@shared/types";
 import Logger from "@server/logging/Logger";
@@ -5,7 +6,26 @@ import { Integration, IntegrationAuthentication } from "@server/models";
 import { BaseIssueProvider } from "@server/utils/BaseIssueProvider";
 import { GitLab } from "./gitlab";
 import { sequelize } from "@server/storage/database";
-import { Op } from "sequelize";
+import { Op, type WhereOptions } from "sequelize";
+
+interface GitLabWebhookPayload {
+  event_name?: string;
+  old_full_path?: string;
+  old_username?: string;
+  full_path?: string;
+  username?: string;
+  group_id?: string;
+  user_id?: string;
+  project_id?: string | number;
+  project_namespace_id?: string | number;
+  name?: string;
+  path_with_namespace?: string;
+  changes?: { before: string }[];
+  project?: {
+    name: string;
+    path_with_namespace: string;
+  };
+}
 
 export class GitLabIssueProvider extends BaseIssueProvider {
   constructor() {
@@ -50,7 +70,7 @@ export class GitLabIssueProvider extends BaseIssueProvider {
         }))
       );
     } catch (err) {
-      Logger.warn("Failed to fetch projects from GitLab", err);
+      Logger.warn("Failed to fetch projects from GitLab", toError(err));
     }
 
     return sources;
@@ -59,12 +79,15 @@ export class GitLabIssueProvider extends BaseIssueProvider {
   async handleWebhook({
     payload,
     headers,
+    teamId,
   }: {
     payload: Record<string, unknown>;
     headers: Record<string, unknown>;
+    teamId: string | null | undefined;
   }) {
     const hookId = headers["x-gitlab-webhook-uuid"] as string;
-    const eventName = payload.event_name as string;
+    const typedPayload = payload as GitLabWebhookPayload;
+    const eventName = typedPayload.event_name;
 
     if (!eventName) {
       Logger.warn(
@@ -73,35 +96,44 @@ export class GitLabIssueProvider extends BaseIssueProvider {
       return;
     }
 
+    if (teamId === undefined) {
+      Logger.warn(`Received GitLab webhook without authorization scope`);
+      return;
+    }
+
     switch (eventName) {
       case "project_update":
       case "project_transfer":
       case "project_rename":
-        await this.updateProject(payload);
+        await this.updateProject(typedPayload, teamId);
         break;
       case "repository_update":
-        await this.createProject(payload);
+        await this.createProject(typedPayload, teamId);
         break;
       case "project_destroy":
-        await this.destroyProject(payload);
+        await this.destroyProject(typedPayload, teamId);
         break;
       case "group_rename":
       case "user_rename":
-        await this.updateNamespace(payload);
+        await this.updateNamespace(typedPayload, teamId);
         break;
       case "user_destroy":
       case "group_destroy":
-        await this.destroyNamespace(payload);
+        await this.destroyNamespace(typedPayload, teamId);
         break;
       default:
         break;
     }
   }
 
-  private async updateNamespace(payload: Record<string, any>) {
+  private async updateNamespace(
+    payload: GitLabWebhookPayload,
+    teamId: string | null
+  ) {
     const name = payload.old_full_path ?? payload.old_username;
     const where = {
       service: IntegrationService.GitLab,
+      ...(teamId ? { teamId } : {}),
       [Op.and]: sequelize.literal(`"issueSources"::jsonb @> :jsonCondition`),
     };
     const jsonCondition = JSON.stringify([{ owner: { name } }]);
@@ -110,12 +142,18 @@ export class GitLabIssueProvider extends BaseIssueProvider {
       const integration = (await Integration.findOne({
         where,
         replacements: { jsonCondition },
-        lock: transaction.LOCK.UPDATE,
+        lock: transaction.LOCK.NO_KEY_UPDATE,
         transaction,
       })) as Integration<IntegrationType.Embed>;
 
       if (!integration) {
         Logger.warn(`GitLab namespace_update event without integration;`);
+        return;
+      }
+
+      const newName = payload.full_path ?? payload.username;
+      if (!newName) {
+        Logger.warn(`GitLab namespace_update event without new name`);
         return;
       }
 
@@ -126,7 +164,7 @@ export class GitLabIssueProvider extends BaseIssueProvider {
             ...source,
             owner: {
               id: payload.group_id || source.owner.id,
-              name: payload.full_path ?? payload.username,
+              name: newName,
             },
           };
         }
@@ -139,19 +177,33 @@ export class GitLabIssueProvider extends BaseIssueProvider {
     });
   }
 
-  private async destroyNamespace(payload: Record<string, any>) {
+  private async destroyNamespace(
+    payload: GitLabWebhookPayload,
+    teamId: string | null
+  ) {
+    if (!payload.user_id && !payload.full_path) {
+      Logger.warn(
+        `GitLab namespace_destroy event without user_id or full_path`
+      );
+      return;
+    }
+
     let replacements = {};
-    const whereCondition: any = {
+    const whereCondition: WhereOptions = {
       service: IntegrationService.GitLab,
+      ...(teamId ? { teamId } : {}),
+      ...(payload.user_id && {
+        "settings.gitlab.installation.account.id": payload.user_id,
+      }),
+      ...(!payload.user_id &&
+        payload.full_path && {
+          [Op.and]: sequelize.literal(
+            `"issueSources"::jsonb @> :jsonCondition`
+          ),
+        }),
     };
 
-    if (payload.user_id) {
-      whereCondition["settings.gitlab.installation.account.id"] =
-        payload.user_id;
-    } else if (payload.full_path) {
-      whereCondition[Op.and] = sequelize.literal(
-        `"issueSources"::jsonb @> :jsonCondition`
-      );
+    if (!payload.user_id && payload.full_path) {
       replacements = {
         jsonCondition: JSON.stringify([{ owner: { name: payload.full_path } }]),
       };
@@ -161,7 +213,7 @@ export class GitLabIssueProvider extends BaseIssueProvider {
       const integrations = (await Integration.findAll({
         where: whereCondition,
         replacements,
-        lock: transaction.LOCK.UPDATE,
+        lock: transaction.LOCK.NO_KEY_UPDATE,
         transaction,
       })) as Integration<IntegrationType.Embed>[];
 
@@ -181,17 +233,21 @@ export class GitLabIssueProvider extends BaseIssueProvider {
           integration.changed("issueSources", true);
           await integration.save({ transaction });
         } else if (payload.user_id) {
-          await integration.destroy();
+          await integration.destroy({ transaction });
         }
       }
     });
   }
 
-  private async destroyProject(payload: Record<string, any>) {
+  private async destroyProject(
+    payload: GitLabWebhookPayload,
+    teamId: string | null
+  ) {
     await sequelize.transaction(async (transaction) => {
       const integrations = await Integration.findAll({
         where: {
           service: IntegrationService.GitLab,
+          ...(teamId ? { teamId } : {}),
           [Op.and]: sequelize.where(
             sequelize.literal(`"issueSources"::jsonb @> :projectJson`),
             Op.eq,
@@ -201,7 +257,7 @@ export class GitLabIssueProvider extends BaseIssueProvider {
         replacements: {
           projectJson: JSON.stringify([{ id: String(payload.project_id) }]),
         },
-        lock: transaction.LOCK.UPDATE,
+        lock: transaction.LOCK.NO_KEY_UPDATE,
         transaction,
       });
 
@@ -223,21 +279,32 @@ export class GitLabIssueProvider extends BaseIssueProvider {
     });
   }
 
-  private async createProject(payload: Record<string, any>) {
-    const createEvent = payload.changes.some((p: { before: string }) =>
+  private async createProject(
+    payload: GitLabWebhookPayload,
+    teamId: string | null
+  ) {
+    const createEvent = payload.changes?.some((p: { before: string }) =>
       /^0{40}$/.test(p.before)
     );
 
     if (!createEvent) {
       return;
     }
+
+    const project = payload.project;
+    if (!project || !payload.project_id) {
+      return;
+    }
+
     await sequelize.transaction(async (transaction) => {
       const integration = (await Integration.findOne({
         where: {
           service: IntegrationService.GitLab,
+          ...(teamId ? { teamId } : {}),
           "settings.gitlab.installation.account.id": payload.user_id,
         },
-        lock: transaction.LOCK.UPDATE,
+        lock: transaction.LOCK.NO_KEY_UPDATE,
+        transaction,
       })) as Integration<IntegrationType.Embed>;
 
       if (!integration) {
@@ -245,7 +312,6 @@ export class GitLabIssueProvider extends BaseIssueProvider {
         return;
       }
 
-      const project = payload.project;
       const owner = {
         id: "", // namespace.id is not provided in this webhook payload
         name: project.path_with_namespace.split("/").slice(0, -1).join("/"),
@@ -264,11 +330,21 @@ export class GitLabIssueProvider extends BaseIssueProvider {
     });
   }
 
-  private async updateProject(payload: Record<string, any>) {
+  private async updateProject(
+    payload: GitLabWebhookPayload,
+    teamId: string | null
+  ) {
+    if (!payload.name || !payload.path_with_namespace) {
+      return;
+    }
+    const newName = payload.name;
+    const pathWithNamespace = payload.path_with_namespace;
+
     await sequelize.transaction(async (transaction) => {
       const integrations = await Integration.findAll({
         where: {
           service: IntegrationService.GitLab,
+          ...(teamId ? { teamId } : {}),
           [Op.and]: sequelize.where(
             sequelize.literal(`"issueSources"::jsonb @> :projectJson`),
             Op.eq,
@@ -278,7 +354,7 @@ export class GitLabIssueProvider extends BaseIssueProvider {
         replacements: {
           projectJson: JSON.stringify([{ id: String(payload.project_id) }]),
         },
-        lock: transaction.LOCK.UPDATE,
+        lock: transaction.LOCK.NO_KEY_UPDATE,
         transaction,
       });
 
@@ -293,8 +369,8 @@ export class GitLabIssueProvider extends BaseIssueProvider {
         );
 
         if (source) {
-          source.name = payload.name;
-          source.owner.name = payload.path_with_namespace
+          source.name = newName;
+          source.owner.name = pathWithNamespace
             .split("/")
             .slice(0, -1)
             .join("/");

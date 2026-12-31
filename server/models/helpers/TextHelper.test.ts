@@ -1,8 +1,24 @@
+// @vitest-isolate true
 import { createContext } from "@server/context";
-import { buildProseMirrorDoc, buildUser } from "@server/test/factories";
+import {
+  buildAttachment,
+  buildProseMirrorDoc,
+  buildUser,
+} from "@server/test/factories";
+import env from "@server/env";
+import type FileStorage from "@server/storage/files";
 import { ProsemirrorHelper } from "./ProsemirrorHelper";
+import { TextHelper } from "./TextHelper";
 
-jest.mock("@server/storage/files");
+vi.mock("@server/storage/files");
+
+// The helpers were loaded before the mock above, so they use the real module.
+const getFileStorage = async () =>
+  (
+    await vi.importActual<{ default: typeof FileStorage }>(
+      "@server/storage/files"
+    )
+  ).default;
 
 describe("ProsemirrorHelper", () => {
   describe("replaceImagesWithAttachments", () => {
@@ -165,6 +181,114 @@ describe("ProsemirrorHelper", () => {
       );
 
       expect(result.toJSON()).toEqual(doc.toJSON());
+    });
+
+    it("should keep a fetch timeout when there are many images", async () => {
+      const user = await buildUser();
+      const ctx = createContext({ user });
+      const storeFromUrl = vi
+        .spyOn(await getFileStorage(), "storeFromUrl")
+        .mockResolvedValue(undefined);
+
+      const doc = buildProseMirrorDoc([
+        {
+          type: "paragraph",
+          content: [
+            {
+              type: "image",
+              attrs: { src: "https://example.com/image.png" },
+            },
+            ...Array.from({ length: env.REQUEST_TIMEOUT }, (_, i) => ({
+              type: "image",
+              attrs: { src: String(i) },
+            })),
+          ],
+        },
+      ]);
+
+      await ProsemirrorHelper.replaceImagesWithAttachments(ctx, doc, user);
+
+      expect(storeFromUrl).toHaveBeenCalledTimes(1);
+      expect(storeFromUrl.mock.calls[0][3]?.timeout).toBeGreaterThan(0);
+      storeFromUrl.mockRestore();
+    });
+  });
+});
+
+describe("TextHelper", () => {
+  describe("replaceImagesWithAttachments", () => {
+    it("should keep a fetch timeout when there are many images", async () => {
+      const user = await buildUser();
+      const ctx = createContext({ user });
+      const storeFromUrl = vi
+        .spyOn(await getFileStorage(), "storeFromUrl")
+        .mockResolvedValue(undefined);
+
+      const text = [
+        "![](https://example.com/image.png)",
+        ...Array.from({ length: env.REQUEST_TIMEOUT }, (_, i) => `![](${i})`),
+      ].join(" ");
+
+      await TextHelper.replaceImagesWithAttachments(ctx, text, user);
+
+      expect(storeFromUrl).toHaveBeenCalledTimes(1);
+      expect(storeFromUrl.mock.calls[0][3]?.timeout).toBeGreaterThan(0);
+      storeFromUrl.mockRestore();
+    });
+  });
+
+  describe("attachmentsToSignedUrls", () => {
+    it("should return the text when there are no attachments", async () => {
+      const user = await buildUser();
+      const text = "<p>No attachments here</p>";
+
+      const result = await TextHelper.attachmentsToSignedUrls(
+        text,
+        user.teamId
+      );
+
+      expect(result).toEqual(text);
+    });
+
+    it("should replace each attachment url with a signed url", async () => {
+      const user = await buildUser();
+      const first = await buildAttachment({
+        teamId: user.teamId,
+        userId: user.id,
+      });
+      const second = await buildAttachment({
+        teamId: user.teamId,
+        userId: user.id,
+      });
+      const text = `<img src="${first.redirectUrl}"><img src="${second.redirectUrl}"><a href="${first.redirectUrl}">file</a>`;
+
+      const result = await TextHelper.attachmentsToSignedUrls(
+        text,
+        user.teamId
+      );
+
+      const urls = Array.from(
+        result.matchAll(/(?:src|href)="([^"]+)"/g),
+        (match) => match[1]
+      );
+
+      expect(result).not.toContain("/api/attachments.redirect");
+      expect(urls).toHaveLength(3);
+      expect(urls[0]).not.toEqual(urls[1]);
+      expect(urls[2]).toEqual(urls[0]);
+    });
+
+    it("should not sign attachments from another team", async () => {
+      const user = await buildUser();
+      const attachment = await buildAttachment();
+      const text = `<img src="${attachment.redirectUrl}">`;
+
+      const result = await TextHelper.attachmentsToSignedUrls(
+        text,
+        user.teamId
+      );
+
+      expect(result).toEqual(text);
     });
   });
 });

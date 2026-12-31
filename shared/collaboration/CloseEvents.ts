@@ -27,6 +27,16 @@ export const AuthorizationFailed = {
 };
 
 /**
+ * The access the user was granted may have changed and must be established
+ * again. The client is expected to reconnect, at which point it is either
+ * authorized as normal or refused with `AuthorizationFailed`.
+ */
+export const AuthorizationChanged = {
+  code: 4205,
+  reason: "Authorization Changed",
+};
+
+/**
  * The server is refusing to process the request because there are too many connections
  * to the given document.
  */
@@ -49,4 +59,13 @@ export const EditorUpdateError = {
 export const ConnectionTimeout = {
   code: 4408,
   reason: "Connection Timeout",
+};
+
+/**
+ * The collaborative state of the document was replaced. The client must
+ * discard its local copy and connect to the new state generation.
+ */
+export const DocumentReset = {
+  code: 4409,
+  reason: "Document Reset",
 };

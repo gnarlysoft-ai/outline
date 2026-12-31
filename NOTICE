@@ -14,8 +14,14 @@ Modifications made by Gnarlysoft (2026):
     shared/editor/rules/excalidraw.ts
     app/editor/menus/block.tsx
 
-- M365 / Azure SSO enhancements
-    plugins/azure/server/auth/azure.ts
+- Live HTML blocks (docs/live-html.md)
+    shared/editor/lib/htmlLive.ts
+    shared/editor/extensions/HtmlLive.ts
+    server/routes/htmlLive.ts
+    server/services/web.ts
+    shared/editor/nodes/CodeFence.ts
+    shared/editor/lib/code.ts
+    app/editor/menus/block.tsx
 
 - AWS CDK + CloudFormation deployment templates
     infra/

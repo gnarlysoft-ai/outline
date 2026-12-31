@@ -1,7 +1,19 @@
 import { faker } from "@faker-js/faker";
 import { randomUUID } from "node:crypto";
-import { TeamPreference } from "@shared/types";
-import { buildDocument, buildTeam } from "@server/test/factories";
+import { CommentingAccess, TeamPreference } from "@shared/types";
+import { createContext } from "@server/context";
+import { sequelize } from "@server/storage/database";
+import {
+  buildDocument,
+  buildGroup,
+  buildGroupUser,
+  buildSearchQuery,
+  buildTeam,
+  buildUser,
+} from "@server/test/factories";
+import Document from "../Document";
+import GroupUser from "../GroupUser";
+import SearchQuery from "../SearchQuery";
 import User from "../User";
 
 describe("Model", () => {
@@ -23,9 +35,9 @@ describe("Model", () => {
 
     it("should return partial of objects", async () => {
       const team = await buildTeam();
-      team.setPreference(TeamPreference.Commenting, false);
+      team.setPreference(TeamPreference.Commenting, CommentingAccess.None);
       expect(team.changeset.attributes.preferences).toEqual({
-        commenting: false,
+        commenting: CommentingAccess.None,
       });
       expect(team.changeset.previous.preferences).toEqual({});
     });
@@ -49,6 +61,95 @@ describe("Model", () => {
         document.collaboratorIds
       );
       expect(document.changeset.previous.collaboratorIds).toEqual(prev);
+    });
+  });
+
+  describe("fill", () => {
+    it("should skip undefined values", async () => {
+      const team = await buildTeam({ name: "Test Team", guestSignin: true });
+      team.fill({ name: undefined, guestSignin: false });
+
+      expect(team.name).toEqual("Test Team");
+      expect(team.guestSignin).toEqual(false);
+      expect(team.changed()).toEqual(["guestSignin"]);
+    });
+
+    it("should set null values", async () => {
+      const team = await buildTeam({ avatarUrl: "https://example.com/a.png" });
+      team.fill({ avatarUrl: null });
+
+      expect(team.avatarUrl).toBeNull();
+    });
+  });
+
+  describe("updateWithCtx", () => {
+    it("should not clear attributes with undefined values", async () => {
+      const team = await buildTeam({ name: "Test Team" });
+      const user = await buildUser({ teamId: team.id });
+      await team.updateWithCtx(createContext({ user }), {
+        name: undefined,
+        guestSignin: false,
+      });
+      await team.reload();
+
+      expect(team.name).toEqual("Test Team");
+      expect(team.guestSignin).toEqual(false);
+    });
+  });
+
+  describe("findOrCreateWithCtx", () => {
+    it("should return the existing row when another request creates it first", async () => {
+      const user = await buildUser();
+      const group = await buildGroup({ teamId: user.teamId });
+      const existing = await buildGroupUser({
+        groupId: group.id,
+        userId: user.id,
+        teamId: user.teamId,
+      });
+
+      // Simulate the race: the first lookup misses the row created concurrently.
+      vi.spyOn(GroupUser, "findOne").mockResolvedValueOnce(null);
+
+      const [groupUser, created] = await sequelize.transaction(
+        async (transaction) =>
+          GroupUser.findOrCreateWithCtx(createContext({ user, transaction }), {
+            where: { groupId: group.id, userId: user.id },
+            defaults: { createdById: user.id },
+          })
+      );
+
+      expect(created).toBe(false);
+      expect(groupUser.groupId).toEqual(existing.groupId);
+      expect(groupUser.userId).toEqual(existing.userId);
+    });
+
+    it("should return an existing unpublished document when unscoped", async () => {
+      const user = await buildUser();
+      const existing = await buildDocument({
+        teamId: user.teamId,
+        userId: user.id,
+        publishedAt: null,
+      });
+
+      const [document, created] = await sequelize.transaction(
+        async (transaction) =>
+          Document.unscoped().findOrCreateWithCtx(
+            createContext({ user, transaction }),
+            {
+              where: { id: existing.id },
+              defaults: {
+                title: "Duplicate",
+                teamId: user.teamId,
+                collectionId: existing.collectionId,
+                createdById: user.id,
+                lastModifiedById: user.id,
+              },
+            }
+          )
+      );
+
+      expect(created).toBe(false);
+      expect(document.id).toEqual(existing.id);
     });
   });
 
@@ -95,6 +196,60 @@ describe("Model", () => {
       expect(usersBatch.length).toEqual(2);
       expect(usersBatch[0].length).toEqual(2);
       expect(usersBatch[1].length).toEqual(2);
+    });
+
+    it("should not skip records when the callback deletes them", async () => {
+      const team = await buildTeam();
+      await Promise.all(
+        [...Array(5)].map(() => buildSearchQuery({ teamId: team.id }))
+      );
+
+      const total = await SearchQuery.findAllInBatches<SearchQuery>(
+        {
+          attributes: ["id"],
+          where: { teamId: team.id },
+          order: [["createdAt", "ASC"]],
+          batchLimit: 2,
+        },
+        async (searchQueries) => {
+          await SearchQuery.destroy({
+            where: { id: searchQueries.map((searchQuery) => searchQuery.id) },
+          });
+        }
+      );
+
+      expect(total).toEqual(5);
+      expect(await SearchQuery.count({ where: { teamId: team.id } })).toEqual(
+        0
+      );
+    });
+
+    it("should not skip or repeat records when ordering by a non-unique column", async () => {
+      const team = await buildTeam();
+      await User.bulkCreate(
+        [...Array(10)].map(() => ({
+          email: faker.internet.email().toLowerCase(),
+          name: faker.person.fullName(),
+          teamId: team.id,
+        }))
+      );
+
+      const seen: string[] = [];
+
+      await User.findAllInBatches<User>(
+        {
+          attributes: ["id"],
+          where: { teamId: team.id },
+          order: [["createdAt", "ASC"]],
+          batchLimit: 3,
+        },
+        async (foundUsers) => {
+          seen.push(...foundUsers.map((user) => user.id));
+        }
+      );
+
+      expect(seen.length).toEqual(10);
+      expect(new Set(seen).size).toEqual(10);
     });
   });
 });

@@ -1,11 +1,17 @@
-import debounce from "lodash/debounce";
+import { debounce } from "es-toolkit/compat";
 import { observer } from "mobx-react";
 import * as React from "react";
+import { Controller, useForm, useWatch } from "react-hook-form";
 import { Trans, useTranslation } from "react-i18next";
 import { toast } from "sonner";
+import styled from "styled-components";
+import { colorPalette } from "@shared/constants";
+import { errToString } from "@shared/utils/error";
+import { GroupPermissionHelper } from "@shared/utils/GroupPermissionHelper";
 import Group from "~/models/Group";
 import type User from "~/models/User";
 import Invite from "~/scenes/Invite";
+import { performBatch } from "~/actions/definitions/common";
 import { Avatar, AvatarSize } from "~/components/Avatar";
 import Badge from "~/components/Badge";
 import Button from "~/components/Button";
@@ -14,7 +20,9 @@ import ConfirmationDialog from "~/components/ConfirmationDialog";
 import DelayedMount from "~/components/DelayedMount";
 import Empty from "~/components/Empty";
 import Flex from "~/components/Flex";
+import { ResolvedGroupIcon } from "~/components/Icons/GroupIcon";
 import Input from "~/components/Input";
+import { createLazyComponent } from "~/components/LazyLoad";
 import PlaceholderList from "~/components/List/Placeholder";
 import PaginatedList from "~/components/PaginatedList";
 import { ListItem } from "~/components/Sharing/components/ListItem";
@@ -34,132 +42,111 @@ import Switch from "~/components/Switch";
 import history from "~/utils/history";
 import { settingsPath } from "~/utils/routeHelpers";
 
+const IconPicker = createLazyComponent(() => import("~/components/IconPicker"));
+
 type Props = {
   group: Group;
   onSubmit: () => void;
 };
 
+interface GroupFormData {
+  name: string;
+  description: string;
+  icon: string | null;
+  color: string | null;
+  disableMentions: boolean;
+}
+
 export function CreateGroupDialog() {
   const { dialogs, groups } = useStores();
-  const { t } = useTranslation();
-  const [name, setName] = React.useState<string | undefined>();
-  const [description, setDescription] = React.useState<string | undefined>();
-  const [isSaving, setIsSaving] = React.useState(false);
 
   const handleSubmit = React.useCallback(
-    async (ev: React.SyntheticEvent) => {
-      ev.preventDefault();
-      setIsSaving(true);
-
-      const group = new Group(
-        {
-          name,
-          description,
-        },
-        groups
-      );
-
-      try {
-        await group.save();
-        dialogs.closeAllModals();
-        history.push(settingsPath("groups", group.id, "members"));
-      } catch (err) {
-        toast.error(err.message);
-      } finally {
-        setIsSaving(false);
-      }
+    async (data: GroupFormData) => {
+      const group = new Group({ ...data }, groups);
+      await group.save();
+      dialogs.closeAllModals();
+      history.push(settingsPath("groups", group.id, "members"));
     },
-    [dialogs, groups, name, description]
+    [dialogs, groups]
   );
 
-  return (
-    <form onSubmit={handleSubmit}>
-      <Text as="p" type="secondary">
-        <Trans>
-          Groups are for organizing your team. They work best when centered
-          around a function or a responsibility — Support or Engineering for
-          example.
-        </Trans>
-      </Text>
-      <Flex column>
-        <Input
-          type="text"
-          label="Name"
-          onChange={(e) => setName(e.target.value)}
-          value={name}
-          required
-          autoFocus
-          flex
-        />
-        <Input
-          type="textarea"
-          label="Description"
-          placeholder={t("Optional")}
-          onChange={(e) => setDescription(e.target.value)}
-          value={description || ""}
-          maxLength={GroupValidation.maxDescriptionLength}
-          flex
-        />
-      </Flex>
-      <Text as="p" type="secondary">
-        <Trans>You’ll be able to add people to the group next.</Trans>
-      </Text>
-
-      <Button type="submit" disabled={isSaving || !name}>
-        {isSaving ? `${t("Creating")}…` : t("Continue")}
-      </Button>
-    </form>
-  );
+  return <GroupForm onSubmit={handleSubmit} />;
 }
 
 export function EditGroupDialog({ group, onSubmit }: Props) {
-  const { t } = useTranslation();
-  const [name, setName] = React.useState(group.name);
-  const [description, setDescription] = React.useState(group.description || "");
-  const [disableMentions, setDisableMentions] = React.useState(
-    group.disableMentions || false
-  );
-  const [isSaving, setIsSaving] = React.useState(false);
   const handleSubmit = React.useCallback(
-    async (ev: React.SyntheticEvent) => {
-      ev.preventDefault();
-      setIsSaving(true);
+    async (data: GroupFormData) => {
+      await group.save({ ...data });
+      onSubmit();
+    },
+    [group, onSubmit]
+  );
 
+  return <GroupForm group={group} onSubmit={handleSubmit} />;
+}
+
+function GroupForm({
+  group,
+  onSubmit,
+}: {
+  group?: Group;
+  onSubmit: (data: GroupFormData) => Promise<void>;
+}) {
+  const { t } = useTranslation();
+  const { register, handleSubmit, formState, setValue, control } =
+    useForm<GroupFormData>({
+      mode: "all",
+      defaultValues: {
+        name: group?.name ?? "",
+        description: group?.description ?? "",
+        icon: group?.icon ?? null,
+        color: group?.color ?? null,
+        disableMentions: group?.disableMentions ?? false,
+      },
+    });
+  const [name, icon, color] = useWatch({
+    control,
+    name: ["name", "icon", "color"],
+  });
+  const disabled = group?.isExternallyManaged;
+
+  const handleIconChange = React.useCallback(
+    (newIcon: string | null, newColor: string | null) => {
+      setValue("icon", newIcon);
+      setValue("color", newColor);
+    },
+    [setValue]
+  );
+
+  const handleFormSubmit = React.useCallback(
+    async (data: GroupFormData) => {
       try {
-        await group.save({
-          name,
-          description,
-          disableMentions,
-        });
-        onSubmit();
+        await onSubmit(data);
       } catch (err) {
-        toast.error(err.message);
-      } finally {
-        setIsSaving(false);
+        toast.error(errToString(err));
       }
     },
-    [group, onSubmit, name, description, disableMentions]
-  );
-
-  const handleNameChange = React.useCallback(
-    (ev: React.ChangeEvent<HTMLInputElement>) => {
-      setName(ev.target.value);
-    },
-    []
+    [onSubmit]
   );
 
   return (
-    <form onSubmit={handleSubmit}>
+    <form onSubmit={handleSubmit(handleFormSubmit)}>
       <Text as="p" type="secondary">
-        {group.isExternallyManaged ? (
+        {!group ? (
+          <Trans>
+            Groups are for organizing your team. They work best when centered
+            around a function or a responsibility — Support or Engineering, for
+            example.
+          </Trans>
+        ) : group.isExternallyManaged ? (
           <Trans>
             This group is managed by an external authentication provider. The
-            name is synced automatically and cannot be changed.
+            name and description are synced automatically and cannot be changed.
           </Trans>
         ) : (
           <Trans>
-            You can edit the name of this group at any time, however doing so
-            too often might confuse your team mates.
+            You can edit the name of this group at any time, but doing so too
+            often might confuse your teammates.
           </Trans>
         )}
       </Text>
@@ -167,9 +154,18 @@ export function EditGroupDialog({ group, onSubmit }: Props) {
         <Input
           type="text"
           label={t("Name")}
-          onChange={handleNameChange}
-          value={name}
-          disabled={group.isExternallyManaged}
+          {...register("name", { required: true })}
+          maxLength={GroupValidation.maxNameLength}
+          prefix={
+            <GroupIconPicker
+              icon={icon}
+              color={color}
+              initial={name.charAt(0).toUpperCase()}
+              onChange={handleIconChange}
+            />
+          }
+          showCharacterCount
+          disabled={disabled}
           required
           autoFocus
           flex
@@ -178,34 +174,62 @@ export function EditGroupDialog({ group, onSubmit }: Props) {
           type="textarea"
           label={t("Description")}
           placeholder={t("Optional")}
-          onChange={(e) => setDescription(e.target.value)}
-          value={description}
+          {...register("description")}
           maxLength={GroupValidation.maxDescriptionLength}
+          disabled={disabled}
           flex
         />
-        <Switch
-          id="mentions"
-          label={t("Hidden")}
-          note={t(
-            "Prevent this group from being mentionable in documents or comments"
-          )}
-          checked={disableMentions}
-          onChange={setDisableMentions}
-        />
+        {group && (
+          <Controller
+            control={control}
+            name="disableMentions"
+            render={({ field }) => (
+              <Switch
+                id="mentions"
+                label={t("Hidden")}
+                note={t(
+                  "Prevent this group from being mentionable in documents or comments"
+                )}
+                checked={field.value}
+                onChange={field.onChange}
+              />
+            )}
+          />
+        )}
       </Flex>
+      {!group && (
+        <Text as="p" type="secondary">
+          <Trans>You’ll be able to add people to the group next.</Trans>
+        </Text>
+      )}
 
-      <Button type="submit" disabled={isSaving || !name}>
-        {isSaving ? `${t("Saving")}…` : t("Save")}
+      <Button
+        type="submit"
+        disabled={formState.isSubmitting || !formState.isValid}
+      >
+        {group
+          ? formState.isSubmitting
+            ? `${t("Saving")}…`
+            : t("Save")
+          : formState.isSubmitting
+            ? `${t("Creating")}…`
+            : t("Continue")}
       </Button>
     </form>
   );
 }
 
-export function DeleteGroupDialog({ group, onSubmit }: Props) {
+export function DeleteGroupDialog({
+  groups,
+  onSubmit,
+}: {
+  groups: Group[];
+  onSubmit: () => void;
+}) {
   const { t } = useTranslation();
 
   const handleSubmit = async () => {
-    await group.delete();
+    await performBatch(groups, (group) => group.delete());
     onSubmit();
   };
 
@@ -216,15 +240,22 @@ export function DeleteGroupDialog({ group, onSubmit }: Props) {
       savingText={`${t("Deleting")}…`}
       danger
     >
-      <Trans
-        defaults="Are you sure about that? Deleting the <em>{{groupName}}</em> group will cause its members to lose access to collections and documents that it is associated with."
-        values={{
-          groupName: group.name,
-        }}
-        components={{
-          em: <strong />,
-        }}
-      />
+      {groups.length === 1 ? (
+        <Trans
+          defaults="Are you sure about that? Deleting the <em>{{groupName}}</em> group will cause its members to lose access to collections and documents that it is associated with."
+          values={{
+            groupName: groups[0].name,
+          }}
+          components={{
+            em: <strong />,
+          }}
+        />
+      ) : (
+        t(
+          "Are you sure about that? Deleting {{ count }} group will cause its members to lose access to collections and documents that it is associated with.",
+          { count: groups.length }
+        )
+      )}
     </ConfirmationDialog>
   );
 }
@@ -370,11 +401,11 @@ const GroupMemberListItem = observer(function ({
     () =>
       [
         {
-          label: t("Group admin"),
+          label: GroupPermissionHelper.displayName(GroupPermission.Admin, t),
           value: GroupPermission.Admin,
         },
         {
-          label: t("Member"),
+          label: GroupPermissionHelper.displayName(GroupPermission.Member, t),
           value: GroupPermission.Member,
         },
         {
@@ -430,7 +461,7 @@ const GroupMemberListItem = observer(function ({
                       });
                     }
                   } catch (err) {
-                    toast.error(err.message);
+                    toast.error(errToString(err));
                     return false;
                   }
                   return true;
@@ -445,3 +476,39 @@ const GroupMemberListItem = observer(function ({
     />
   );
 });
+
+type GroupIconPickerProps = {
+  icon: string | null;
+  color: string | null;
+  initial: string;
+  onChange: (icon: string | null, color: string | null) => void;
+};
+
+function GroupIconPicker({
+  icon,
+  color,
+  initial,
+  onChange,
+}: GroupIconPickerProps) {
+  const fallback = <ResolvedGroupIcon group={{ icon, color, initial }} />;
+
+  return (
+    <React.Suspense fallback={fallback}>
+      <StyledIconPicker
+        icon={icon}
+        color={color ?? colorPalette[0]}
+        initial={initial}
+        popoverPosition="right"
+        onChange={onChange}
+        allowDelete
+      >
+        {icon ? undefined : fallback}
+      </StyledIconPicker>
+    </React.Suspense>
+  );
+}
+
+const StyledIconPicker = styled(IconPicker.Component)`
+  margin-left: 4px;
+  margin-right: 4px;
+`;

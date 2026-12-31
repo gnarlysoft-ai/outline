@@ -1,4 +1,4 @@
-import Router from "koa-router";
+import Router from "@koa/router";
 import type { WhereOptions } from "sequelize";
 import { Op } from "sequelize";
 import { MAX_AVATAR_DISPLAY } from "@shared/constants";
@@ -22,8 +22,9 @@ import {
   presentPolicies,
   presentUser,
 } from "@server/presenters";
-import type { APIContext } from "@server/types";
+import type { Context } from "@server/types";
 import { RateLimiterStrategy } from "@server/utils/RateLimiter";
+import { QueryHelper } from "@server/storage/QueryHelper";
 import pagination from "../middlewares/pagination";
 import * as T from "./schema";
 
@@ -48,10 +49,10 @@ router.post(
   auth(),
   pagination(),
   validate(T.GroupsListSchema),
-  async (ctx: APIContext<T.GroupsListReq>) => {
+  async (ctx: Context<T.GroupsListReq>) => {
     const { sort, direction, query, userId, externalId, name, source } =
       ctx.input.body;
-    const { user } = ctx.state.auth;
+    const { user } = ctx.auth;
     authorize(user, "listGroups", user.team);
 
     let where: WhereOptions<Group> = {
@@ -68,9 +69,7 @@ router.post(
     } else if (query) {
       where = {
         ...where,
-        name: {
-          [Op.iLike]: `%${query}%`,
-        },
+        name: { [Op.iLike]: QueryHelper.likeContains(query) },
       };
     }
 
@@ -121,10 +120,9 @@ router.post(
 
       where = {
         ...where,
-        id: {
-          ...((where.id as object) ?? {}),
-          [source === "manual" ? Op.notIn : Op.in]: sourceGroupIds,
-        },
+        [Op.and]: [
+          { id: { [source === "manual" ? Op.notIn : Op.in]: sourceGroupIds } },
+        ],
       };
     }
 
@@ -151,6 +149,7 @@ router.post(
                 direction,
               ]
             : [sort, direction],
+          ["id", direction],
         ],
         offset: ctx.state.pagination.offset,
         limit: ctx.state.pagination.limit,
@@ -160,24 +159,27 @@ router.post(
       }),
     ]);
 
+    const [presentedGroups, groupUsers] = await Promise.all([
+      Promise.all(groups.map(presentGroup)),
+      Promise.all(
+        groups.map((group) =>
+          GroupUser.scope("withUser").findAll({
+            where: {
+              groupId: group.id,
+            },
+            order: [["permission", "ASC"]],
+            limit: MAX_AVATAR_DISPLAY,
+          })
+        )
+      ),
+    ]);
+
     ctx.body = {
       pagination: { ...ctx.state.pagination, total },
       data: {
-        groups: await Promise.all(groups.map(presentGroup)),
+        groups: presentedGroups,
         // TODO: Deprecated, will remove in the future as language conflicts with GroupMembership
-        groupMemberships: (
-          await Promise.all(
-            groups.map((group) =>
-              GroupUser.scope("withUser").findAll({
-                where: {
-                  groupId: group.id,
-                },
-                order: [["permission", "ASC"]],
-                limit: MAX_AVATAR_DISPLAY,
-              })
-            )
-          )
-        )
+        groupMemberships: groupUsers
           .flat()
           .filter((groupUser) => groupUser.user)
           .map((groupUser) =>
@@ -193,9 +195,9 @@ router.post(
   "groups.info",
   auth(),
   validate(T.GroupsInfoSchema),
-  async (ctx: APIContext<T.GroupsInfoReq>) => {
+  async (ctx: Context<T.GroupsInfoReq>) => {
     const { id, externalId } = ctx.input.body;
-    const { user } = ctx.state.auth;
+    const { user } = ctx.auth;
 
     const include = [
       {
@@ -233,13 +235,17 @@ router.post(
   auth(),
   validate(T.GroupsCreateSchema),
   transaction(),
-  async (ctx: APIContext<T.GroupsCreateReq>) => {
-    const { name, externalId, disableMentions } = ctx.input.body;
-    const { user } = ctx.state.auth;
+  async (ctx: Context<T.GroupsCreateReq>) => {
+    const { name, description, icon, color, externalId, disableMentions } =
+      ctx.input.body;
+    const { user } = ctx.auth;
     authorize(user, "createGroup", user.team);
 
     const group = await Group.createWithCtx(ctx, {
       name,
+      description,
+      icon,
+      color,
       externalId,
       disableMentions,
       teamId: user.teamId,
@@ -261,10 +267,10 @@ router.post(
   auth(),
   validate(T.GroupsUpdateSchema),
   transaction(),
-  async (ctx: APIContext<T.GroupsUpdateReq>) => {
+  async (ctx: Context<T.GroupsUpdateReq>) => {
     const { id } = ctx.input.body;
-    const { user } = ctx.state.auth;
-    const { transaction } = ctx.state;
+    const { user } = ctx.auth;
+    const { transaction } = ctx;
 
     const group = await Group.findByPk(id, {
       transaction,
@@ -280,20 +286,29 @@ router.post(
         externalGroupInclude,
       ],
       lock: {
-        level: transaction.LOCK.UPDATE,
+        level: transaction.LOCK.NO_KEY_UPDATE,
         of: Group,
       },
     });
     authorize(user, "update", group);
 
-    if (
-      group.externalGroups?.length &&
-      ctx.input.body.name !== undefined &&
-      ctx.input.body.name !== group.name
-    ) {
-      throw ValidationError(
-        "The name of a group synced from an external provider cannot be changed"
-      );
+    if (group.externalGroups?.length) {
+      const { name, description } = ctx.input.body;
+
+      if (name !== undefined && name !== group.name) {
+        throw ValidationError(
+          "The name of a group synced from an external provider cannot be changed"
+        );
+      }
+
+      if (
+        description !== undefined &&
+        description !== (group.description ?? "")
+      ) {
+        throw ValidationError(
+          "The description of a group synced from an external provider cannot be changed"
+        );
+      }
     }
 
     await group.updateWithCtx(ctx, ctx.input.body);
@@ -310,16 +325,16 @@ router.post(
   auth(),
   validate(T.GroupsDeleteSchema),
   transaction(),
-  async (ctx: APIContext<T.GroupsDeleteReq>) => {
+  async (ctx: Context<T.GroupsDeleteReq>) => {
     const { id } = ctx.input.body;
-    const { user } = ctx.state.auth;
-    const { transaction } = ctx.state;
+    const { user } = ctx.auth;
+    const { transaction } = ctx;
 
     const group = await Group.findByPk(id, {
       transaction,
       include: [externalGroupInclude],
       lock: {
-        level: transaction.LOCK.UPDATE,
+        level: transaction.LOCK.NO_KEY_UPDATE,
         of: Group,
       },
     });
@@ -338,10 +353,10 @@ router.post(
   auth({ role: UserRole.Admin }),
   validate(T.GroupsDeleteAllSchema),
   transaction(),
-  async (ctx: APIContext<T.GroupsDeleteAllReq>) => {
+  async (ctx: Context<T.GroupsDeleteAllReq>) => {
     const { authenticationProviderId } = ctx.input.body;
-    const { user } = ctx.state.auth;
-    const { transaction } = ctx.state;
+    const { user } = ctx.auth;
+    const { transaction } = ctx;
 
     const authenticationProvider = await AuthenticationProvider.findByPk(
       authenticationProviderId,
@@ -362,10 +377,17 @@ router.post(
     );
 
     if (groupIds.length) {
-      await Group.destroy({
-        where: { id: groupIds },
+      const groups = await Group.findAll({
+        where: { id: groupIds, teamId: user.teamId },
         transaction,
+        lock: transaction.LOCK.NO_KEY_UPDATE,
       });
+
+      // Each group is destroyed individually so that a delete event is
+      // emitted, which revokes the access that its members were granted.
+      for (const group of groups) {
+        await group.destroyWithCtx(ctx);
+      }
     }
 
     ctx.body = {
@@ -379,9 +401,9 @@ router.post(
   auth(),
   pagination(),
   validate(T.GroupsMembershipsSchema),
-  async (ctx: APIContext<T.GroupsMembershipsReq>) => {
+  async (ctx: Context<T.GroupsMembershipsReq>) => {
     const { id, query, permission } = ctx.input.body;
-    const { user } = ctx.state.auth;
+    const { user } = ctx.auth;
 
     const group = await Group.findByPk(id);
     authorize(user, "read", group);
@@ -389,9 +411,7 @@ router.post(
 
     if (query) {
       userWhere = {
-        name: {
-          [Op.iLike]: `%${query}%`,
-        },
+        name: { [Op.iLike]: QueryHelper.likeContains(query) },
       };
     }
 
@@ -420,6 +440,14 @@ router.post(
       GroupUser.findAll({
         ...options,
         order: [["createdAt", "DESC"]],
+        include: [
+          ...options.include,
+          {
+            model: User,
+            as: "createdBy",
+            required: false,
+          },
+        ],
         offset: ctx.state.pagination.offset,
         limit: ctx.state.pagination.limit,
       }),
@@ -442,13 +470,20 @@ router.post(
   auth(),
   validate(T.GroupsAddUserSchema),
   transaction(),
-  async (ctx: APIContext<T.GroupsAddUserReq>) => {
+  async (ctx: Context<T.GroupsAddUserReq>) => {
     const { id, userId, permission } = ctx.input.body;
-    const actor = ctx.state.auth.user;
-    const { transaction } = ctx.state;
+    const actor = ctx.auth.user;
+    const { transaction } = ctx;
 
-    const user = await User.findByPk(userId, { transaction });
+    const user = await User.findByPk(userId, {
+      transaction,
+      lock: transaction.LOCK.NO_KEY_UPDATE,
+    });
     authorize(actor, "read", user);
+
+    if (user.isGuest) {
+      throw ValidationError("Guests cannot be added to groups");
+    }
 
     // Load group with group users for authorization
     const group = await Group.findByPk(id, {
@@ -473,9 +508,7 @@ router.post(
       );
     }
 
-    const userPermission = permission;
-
-    const [groupUser] = await GroupUser.findOrCreateWithCtx(
+    const [groupUser, created] = await GroupUser.findOrCreateWithCtx(
       ctx,
       {
         where: {
@@ -484,18 +517,19 @@ router.post(
         },
         defaults: {
           createdById: actor.id,
-          permission: userPermission || GroupPermission.Member,
+          permission: permission ?? GroupPermission.Member,
         },
       },
       { name: "add_user" }
     );
 
     // If the user already exists in the group, update the permission if provided
-    if (
-      userPermission !== undefined &&
-      groupUser.permission !== userPermission
-    ) {
-      await groupUser.updateWithCtx(ctx, { permission: userPermission });
+    if (permission !== undefined && groupUser.permission !== permission) {
+      await groupUser.updateWithCtx(ctx, { permission });
+    }
+
+    if (created) {
+      await group.reload({ transaction });
     }
 
     groupUser.user = user;
@@ -515,10 +549,10 @@ router.post(
   auth(),
   validate(T.GroupsRemoveUserSchema),
   transaction(),
-  async (ctx: APIContext<T.GroupsRemoveUserReq>) => {
+  async (ctx: Context<T.GroupsRemoveUserReq>) => {
     const { id, userId } = ctx.input.body;
-    const actor = ctx.state.auth.user;
-    const { transaction } = ctx.state;
+    const actor = ctx.auth.user;
+    const { transaction } = ctx;
 
     const group = await Group.findByPk(id, {
       transaction,
@@ -554,7 +588,10 @@ router.post(
       lock: transaction.LOCK.UPDATE,
     });
 
-    await groupUser?.destroyWithCtx(ctx, { name: "remove_user" });
+    if (groupUser) {
+      await groupUser.destroyWithCtx(ctx, { name: "remove_user" });
+      await group.reload({ transaction });
+    }
 
     ctx.body = {
       data: {
@@ -569,10 +606,10 @@ router.post(
   auth(),
   validate(T.GroupsUpdateUserSchema),
   transaction(),
-  async (ctx: APIContext<T.GroupsUpdateUserReq>) => {
+  async (ctx: Context<T.GroupsUpdateUserReq>) => {
     const { id, userId, permission } = ctx.input.body;
-    const actor = ctx.state.auth.user;
-    const { transaction } = ctx.state;
+    const actor = ctx.auth.user;
+    const { transaction } = ctx;
 
     // Load group with group users for authorization
     const group = await Group.findByPk(id, {

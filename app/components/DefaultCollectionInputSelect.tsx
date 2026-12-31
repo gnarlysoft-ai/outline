@@ -4,14 +4,15 @@ import {
   PrivateCollectionIcon,
 } from "outline-icons";
 import { observer } from "mobx-react";
-import { getLuminance } from "polished";
-import React, { useState } from "react";
+import React, { useEffect } from "react";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
 import Icon from "@shared/components/Icon";
-import { colorPalette } from "@shared/utils/collections";
+import { colorPalette } from "@shared/constants";
+import useContrastColor from "@shared/hooks/useContrastColor";
 import type { Option } from "~/components/InputSelect";
 import { InputSelect } from "~/components/InputSelect";
+import useRequest from "~/hooks/useRequest";
 import useStores from "~/hooks/useStores";
 
 type DefaultCollectionInputSelectProps = {
@@ -25,65 +26,39 @@ const DefaultCollectionInputSelect = observer(
     defaultCollectionId,
   }: DefaultCollectionInputSelectProps) => {
     const { t } = useTranslation();
-    const { collections, ui } = useStores();
-    const [fetching, setFetching] = useState(false);
-    const [fetchError, setFetchError] = useState();
+    const { collections } = useStores();
+    const contrastColor = useContrastColor();
+    const { loading, error } = useRequest(
+      collections.fetchAll.ifNeeded,
+      !collections.fetchAll.query().isComplete
+    );
 
-    React.useEffect(() => {
-      async function fetchData() {
-        if (!collections.isLoaded && !fetching && !fetchError) {
-          try {
-            setFetching(true);
-            await collections.fetchPage({
-              limit: 100,
-            });
-          } catch (error) {
-            toast.error(
-              t("Collections could not be loaded, please reload the app")
-            );
-            setFetchError(error);
-          } finally {
-            setFetching(false);
-          }
-        }
+    useEffect(() => {
+      if (error) {
+        toast.error(
+          t("Collections could not be loaded – please reload the app")
+        );
       }
-      void fetchData();
-    }, [fetchError, t, fetching, collections]);
+    }, [error, t]);
 
-    if (fetching) {
+    if (loading) {
       return null;
     }
-
-    const isDark = ui.resolvedTheme === "dark";
 
     // Eagerly resolve collection icon properties within this observer context
     // to avoid MobX warnings when Radix Select clones elements for the trigger.
     const options: Option[] = collections.nonPrivate.reduce(
       (acc, collection) => {
         const collectionIcon = collection.icon;
-        const rawColor = collection.color ?? colorPalette[0];
+        const color = contrastColor(collection.color ?? colorPalette[0]);
 
         let icon: React.ReactElement;
         if (!collectionIcon || collectionIcon === "collection") {
-          const color =
-            isDark && rawColor !== "currentColor"
-              ? getLuminance(rawColor) > 0.09
-                ? rawColor
-                : "currentColor"
-              : rawColor;
           const Component = collection.isPrivate
             ? PrivateCollectionIcon
             : CollectionIconComponent;
           icon = <Component color={color} />;
         } else {
-          let color = rawColor;
-          if (color !== "currentColor") {
-            if (isDark) {
-              color = getLuminance(color) > 0.09 ? color : "currentColor";
-            } else {
-              color = getLuminance(color) < 0.9 ? color : "currentColor";
-            }
-          }
           icon = (
             <Icon
               value={collectionIcon}
@@ -98,7 +73,7 @@ const DefaultCollectionInputSelect = observer(
           ...acc,
           {
             type: "item" as const,
-            label: collection.name,
+            label: collection.displayName,
             value: collection.id,
             icon,
           },
@@ -120,7 +95,7 @@ const DefaultCollectionInputSelect = observer(
         value={defaultCollectionId ?? "home"}
         onChange={onSelectCollection}
         label={t("Start view")}
-        hideLabel
+        labelHidden
         short
       />
     );

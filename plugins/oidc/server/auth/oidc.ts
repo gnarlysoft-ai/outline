@@ -1,4 +1,5 @@
-import Router from "koa-router";
+import Router from "@koa/router";
+import { toError } from "@shared/utils/error";
 import Logger from "@server/logging/Logger";
 import env from "../env";
 import { fetchOIDCConfiguration } from "../oidcDiscovery";
@@ -38,7 +39,9 @@ if (hasManualConfig) {
     try {
       Logger.debug("plugins", "Starting OIDC configuration discovery");
 
-      const oidcConfig = await fetchOIDCConfiguration(env.OIDC_ISSUER_URL!);
+      const oidcConfig = await fetchOIDCConfiguration(env.OIDC_ISSUER_URL!, {
+        retries: 5,
+      });
 
       // Set environment variables for OIDC endpoints so they can be read by OIDC OAuth class
       env.OIDC_AUTH_URI = oidcConfig.authorization_endpoint;
@@ -63,8 +66,9 @@ if (hasManualConfig) {
 
       return router;
     } catch (error) {
-      Logger.fatal("Failed to discover OIDC configuration", error);
-      throw error;
+      // Rethrowing would crash the process before the graceful shutdown runs.
+      Logger.fatal("Failed to discover OIDC configuration", toError(error));
+      return router;
     }
   })();
 }

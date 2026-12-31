@@ -1,18 +1,28 @@
 import type { JobOptions } from "bull";
-import chunk from "lodash/chunk";
-import truncate from "lodash/truncate";
-import uniqBy from "lodash/uniqBy";
+import { chunk, truncate, uniqBy } from "es-toolkit/compat";
+import httpErrors from "http-errors";
 import { Fragment, Node } from "prosemirror-model";
 import type { WhereOptions } from "sequelize";
 import { Transaction } from "sequelize";
 import { randomUUID } from "node:crypto";
-import type { ImportTaskInput, ImportTaskOutput } from "@shared/schema";
+import type {
+  BaseImportTaskInput,
+  ImportTaskInput,
+  ImportTaskOutput,
+} from "@shared/schema";
 import type {
   ImportableIntegrationService,
   ProsemirrorData,
   ProsemirrorDoc,
 } from "@shared/types";
-import { AttachmentPreset, ImportState, ImportTaskState } from "@shared/types";
+import {
+  AttachmentPreset,
+  ImportState,
+  ImportTaskPhase,
+  ImportTaskState,
+} from "@shared/types";
+import { toError } from "@shared/utils/error";
+import { isBase64Url, isExternalUrl, isUrl } from "@shared/utils/urls";
 import { createContext } from "@server/context";
 import { schema } from "@server/editor";
 import Logger from "@server/logging/Logger";
@@ -46,7 +56,6 @@ export default abstract class APIImportTask<
    */
   public async perform({ importTaskId }: Props) {
     let importTask = await ImportTask.findByPk<ImportTask<T>>(importTaskId, {
-      rejectOnEmpty: true,
       include: [
         {
           model: Import,
@@ -56,10 +65,18 @@ export default abstract class APIImportTask<
       ],
     });
 
-    // Don't process any further when the associated import is canceled by the user.
-    if (importTask.import.state === ImportState.Canceled) {
-      importTask.state = ImportTaskState.Canceled;
-      await importTask.save();
+    // The import_task row may have been deleted (e.g. its Import was removed)
+    // between the job being enqueued and the worker picking it up. Nothing to do.
+    if (!importTask) {
+      return;
+    }
+
+    // Stop when the import has ended, or its tasks are all processed already.
+    if (this.isFinished(importTask.import.state)) {
+      if (importTask.state !== ImportTaskState.Completed) {
+        importTask.state = ImportTaskState.Canceled;
+        await importTask.save();
+      }
       return;
     }
 
@@ -85,8 +102,25 @@ export default abstract class APIImportTask<
         await importTask.save();
       }
 
+      if (this.isNonRetryable(err)) {
+        await this.onFailed({ importTaskId });
+      }
+
       throw err; // throw error for retry.
     }
+  }
+
+  /**
+   * Whether a failure is deterministic and therefore not worth retrying. A
+   * 4xx-class error raised by our own error factories signals invalid source
+   * data (a missing file in an export, an unparseable document) rather than a
+   * transient problem such as a network or storage blip.
+   *
+   * @param err The error thrown while performing the task.
+   * @returns true when retrying the task cannot succeed.
+   */
+  private isNonRetryable(err: unknown): boolean {
+    return httpErrors.isHttpError(err) && err.status >= 400 && err.status < 500;
   }
 
   /**
@@ -100,23 +134,33 @@ export default abstract class APIImportTask<
       const importTask = await ImportTask.findByPk<ImportTask<T>>(
         importTaskId,
         {
-          rejectOnEmpty: true,
-          include: [
-            {
-              model: Import,
-              as: "import",
-              required: true,
-            },
-          ],
           transaction,
-          lock: Transaction.LOCK.UPDATE,
+          lock: { level: Transaction.LOCK.NO_KEY_UPDATE, of: ImportTask },
         }
       );
 
-      importTask.state = ImportTaskState.Errored;
-      await importTask.save({ transaction });
+      if (!importTask) {
+        return;
+      }
 
-      const associatedImport = importTask.import;
+      const associatedImport = await this.lockImport(
+        importTask.importId,
+        transaction
+      );
+      if (!associatedImport) {
+        return;
+      }
+
+      // Keep the outcome of a cancel or of a finished import.
+      if (this.isFinished(associatedImport.state)) {
+        return;
+      }
+
+      if (importTask.state !== ImportTaskState.Completed) {
+        importTask.state = ImportTaskState.Errored;
+        await importTask.save({ transaction });
+      }
+
       associatedImport.error = importTask.error; // copy error from ImportTask that caused the failure.
       associatedImport.state = ImportState.Errored;
       await associatedImport.saveWithCtx(
@@ -136,31 +180,39 @@ export default abstract class APIImportTask<
    * @returns Promise that resolves once processing has completed.
    */
   private async onProcess(importTask: ImportTask<T>) {
-    const { taskOutput, childTasksInput } = await this.process(importTask);
+    const { taskOutput, childTasksInput } =
+      importTask.phase === ImportTaskPhase.Bootstrap
+        ? await this.processBootstrap(importTask)
+        : await this.processPage(importTask);
 
-    const taskOutputWithReplacements = await Promise.all(
-      taskOutput.map(async (item) => ({
-        ...item,
-        content: await this.uploadAttachments({
-          doc: item.content,
-          externalId: item.externalId,
-          createdBy: importTask.import.createdBy,
-        }),
-      }))
-    );
+    const taskOutputWithReplacements = this.shouldUploadAttachmentsPerPage()
+      ? await Promise.all(
+          taskOutput.map(async (item) => ({
+            ...item,
+            content: await this.uploadAttachments({
+              doc: item.content,
+              externalId: item.externalId,
+              createdBy: importTask.import.createdBy,
+            }),
+          }))
+        )
+      : taskOutput;
 
     await sequelize.transaction(async (transaction) => {
       await Promise.all(
-        chunk(childTasksInput, PagePerImportTask).map(async (input) => {
-          await ImportTask.create(
-            {
-              state: ImportTaskState.Created,
-              input,
-              importId: importTask.importId,
-            },
-            { transaction }
-          );
-        })
+        chunk(childTasksInput as BaseImportTaskInput, PagePerImportTask).map(
+          async (input) => {
+            await ImportTask.create(
+              {
+                state: ImportTaskState.Created,
+                phase: ImportTaskPhase.Page,
+                input: input as ImportTaskInput<T>,
+                importId: importTask.importId,
+              },
+              { transaction }
+            );
+          }
+        )
       );
 
       importTask.output = taskOutputWithReplacements;
@@ -208,9 +260,22 @@ export default abstract class APIImportTask<
       return await this.scheduleNextTask(nextImportTask);
     }
 
-    // All tasks for this import have been processed.
+    // All tasks for this import have been processed. Run the post-completion
+    // hook before flipping state so subclasses can perform work that must
+    // happen before "imports.processed" downstream handlers fire.
+    await this.onAllTasksCompleted(importTask);
+
     await sequelize.transaction(async (transaction) => {
-      const associatedImport = importTask.import;
+      const associatedImport = await this.lockImport(
+        importTask.importId,
+        transaction
+      );
+
+      // The import may have been canceled while this task was running.
+      if (!associatedImport || this.isFinished(associatedImport.state)) {
+        return;
+      }
+
       associatedImport.state = ImportState.Processed;
       await associatedImport.saveWithCtx(
         createContext({
@@ -224,13 +289,92 @@ export default abstract class APIImportTask<
   }
 
   /**
-   * Process the import task.
-   * This fetches data from external source and converts it to task output.
+   * Whether the import has ended, or its tasks are all processed already.
+   *
+   * @param state state of the import.
+   * @returns true if no more import tasks should change the import.
+   */
+  private isFinished(state: ImportState) {
+    return (
+      state === ImportState.Processed || Import.terminalStates.includes(state)
+    );
+  }
+
+  /**
+   * Load the import with a row lock so that concurrent state changes are not lost.
+   * Completion and failure handlers must change the import state only through
+   * this, and must not change a `Processed` or terminal state.
+   *
+   * @param importId id of the import.
+   * @param transaction transaction to hold the lock in.
+   * @returns the locked import, or null if it does not exist.
+   */
+  private lockImport(importId: string, transaction: Transaction) {
+    return Import.findByPk<Import<T>>(importId, {
+      transaction,
+      lock: { level: transaction.LOCK.NO_KEY_UPDATE, of: Import },
+    });
+  }
+
+  /**
+   * Whether the base class should create Attachment rows and upload S3 blobs
+   * per page during `onProcess`. Defaults to `true` for sources whose
+   * attachments are addressable by per-task URLs (e.g. Notion). Sources where
+   * attachments are shared across pages or live in a single archive may
+   * override this and handle attachment persistence in `onAllTasksCompleted`.
+   *
+   * @returns true to enable the per-page attachment upload step.
+   */
+  protected shouldUploadAttachmentsPerPage(): boolean {
+    return true;
+  }
+
+  /**
+   * Hook invoked after the final import task has been processed but before the
+   * associated `Import` state transitions to `Processed`. Subclasses can
+   * override to perform cross-task finalization (e.g. uploading shared
+   * attachments) that must happen before the persistence pass.
+   *
+   * @param lastImportTask The most recently completed ImportTask for the import.
+   * @returns Promise that resolves when finalization is complete.
+   */
+  protected async onAllTasksCompleted(
+    // oxlint-disable-next-line @typescript-eslint/no-unused-vars
+    lastImportTask: ImportTask<T>
+  ): Promise<void> {
+    return;
+  }
+
+  /**
+   * Bootstrap phase. Runs once per import on a worker that owns the source
+   * artifact (e.g. extracts a zip, walks the file tree, schedules child page
+   * tasks). Subclasses without a bootstrap step leave this unimplemented; the
+   * base only invokes it when an `ImportTask` is created with
+   * `phase === ImportTaskPhase.Bootstrap`.
    *
    * @param importTask ImportTask model to process.
    * @returns Promise with output that resolves once processing has completed.
    */
-  protected abstract process(
+  protected processBootstrap(
+    // oxlint-disable-next-line @typescript-eslint/no-unused-vars
+    importTask: ImportTask<T>
+  ): Promise<ProcessOutput<T>> {
+    throw new Error(
+      `${this.constructor.name} does not implement processBootstrap()`
+    );
+  }
+
+  /**
+   * Page phase. Runs for every `ImportTask` row with
+   * `phase === ImportTaskPhase.Page`, transforming a batch of source pages
+   * into ProseMirror output and optionally cascading descendants as the next
+   * wave of child tasks. Requests made in parallel must all settle before an
+   * error is thrown, so that no request overlaps the retry.
+   *
+   * @param importTask ImportTask model to process.
+   * @returns Promise with output that resolves once processing has completed.
+   */
+  protected abstract processPage(
     importTask: ImportTask<T>
   ): Promise<ProcessOutput<T>>;
 
@@ -279,13 +423,21 @@ export default abstract class APIImportTask<
           node.type.name === "attachment" ? node.attrs.href : node.attrs.src
         );
         const name = String(
-          node.type.name === "image" ? node.attrs.alt : node.attrs.title
+          (node.type.name === "image" ? node.attrs.alt : node.attrs.title) ||
+            node.type.name
         ).trim();
 
         return { url, name: name.length !== 0 ? name : node.type.name };
       }),
       "url"
-    );
+    ).filter((item) => isDownloadableUrl(item.url));
+
+    // Nothing remote to download — content already points at internal
+    // attachments (e.g. a Markdown zip's local files resolved to redirect
+    // URLs), so leave the doc untouched.
+    if (!attachmentsData.length) {
+      return doc;
+    }
 
     await sequelize.transaction(async (transaction) => {
       const dbPromises = attachmentsData.map(async (item) => {
@@ -331,7 +483,7 @@ export default abstract class APIImportTask<
       // upload attachments failure is not critical enough to fail the whole import.
       Logger.error(
         `upload attachment task failed for externalId ${externalId}`,
-        err
+        toError(err)
       );
     }
 
@@ -356,14 +508,23 @@ export default abstract class APIImportTask<
       const attrs = json.attrs ?? {};
 
       if (node.type.name === "attachment") {
-        const attachmentModel = urlToAttachment[attrs.href as string];
         // attachment node uses 'href' attribute.
+        const attachmentModel = urlToAttachment[attrs.href as string];
+        // Nodes already pointing at internal attachments aren't in the map;
+        // leave them untouched.
+        if (!attachmentModel) {
+          return node;
+        }
         attrs.href = attachmentModel.redirectUrl;
         // attachment node can have id.
         attrs.id = attachmentModel.id;
       } else if (node.type.name === "image" || node.type.name === "video") {
         // image & video nodes use 'src' attribute.
-        attrs.src = urlToAttachment[attrs.src as string].redirectUrl;
+        const attachmentModel = urlToAttachment[attrs.src as string];
+        if (!attachmentModel) {
+          return node;
+        }
+        attrs.src = attachmentModel.redirectUrl;
       }
 
       json.attrs = attrs;
@@ -400,4 +561,17 @@ export default abstract class APIImportTask<
       },
     };
   }
+}
+
+/**
+ * Whether the url points to content that can be downloaded into an attachment.
+ *
+ * @param url the url of an image, video, or attachment node.
+ * @returns true if the url is a remote absolute url or base64 data.
+ */
+function isDownloadableUrl(url: string) {
+  return (
+    isExternalUrl(url) &&
+    (!!isBase64Url(url) || isUrl(url, { requireHostname: true }))
+  );
 }

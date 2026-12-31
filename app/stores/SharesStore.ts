@@ -1,12 +1,10 @@
 import invariant from "invariant";
-import filter from "lodash/filter";
-import find from "lodash/find";
-import isUndefined from "lodash/isUndefined";
-import orderBy from "lodash/orderBy";
-import { action, computed, observable } from "mobx";
+import { isUndefined, orderBy } from "es-toolkit/compat";
+import { action, computed, makeObservable, observable, override } from "mobx";
 import type { NavigationNode, PublicTeam } from "@shared/types";
 import type Document from "~/models/Document";
 import Share from "~/models/Share";
+import type User from "~/models/User";
 import type { PartialExcept } from "~/types";
 import { client } from "~/utils/ApiClient";
 import type RootStore from "./RootStore";
@@ -28,16 +26,17 @@ export default class SharesStore extends Store<Share> {
 
   constructor(rootStore: RootStore) {
     super(rootStore, Share);
+    makeObservable(this);
   }
 
-  @computed
+  @override
   get orderedData(): Share[] {
     return orderBy(Array.from(this.data.values()), "createdAt", "asc");
   }
 
   @computed
   get published(): Share[] {
-    return filter(this.orderedData, (share) => share.published);
+    return this.orderedData.filter((share) => share.published);
   }
 
   @action
@@ -48,7 +47,7 @@ export default class SharesStore extends Store<Share> {
     this.remove(share.id);
   };
 
-  @action
+  @override
   async create(
     params:
       | (PartialExcept<Share, "collectionId"> & { type: "collection" })
@@ -66,7 +65,7 @@ export default class SharesStore extends Store<Share> {
     return super.create(params);
   }
 
-  @action
+  @override
   async fetch(id: string) {
     const share = this.get(id);
     const cache = this.sharedCache.get(id);
@@ -74,33 +73,28 @@ export default class SharesStore extends Store<Share> {
       return share;
     }
 
-    this.isFetching = true;
-    try {
-      const res = await client.post(`/${this.apiEndpoint}.info`, {
-        id,
-      });
-      invariant(res?.data, "Data should be available");
+    const res = await client.post(`/${this.apiEndpoint}.info`, {
+      id,
+    });
+    invariant(res?.data, "Data should be available");
 
-      res.data.shares.map(this.add);
+    res.data.shares.map(this.add);
 
-      if (res.data.collection) {
-        this.rootStore.collections.add(res.data.collection);
-      }
-
-      if (res.data.document) {
-        this.rootStore.documents.add(res.data.document);
-      }
-
-      this.sharedCache.set(id, {
-        sharedTree: res.data.sharedTree,
-        team: res.data.team,
-      });
-      this.addPolicies(res.policies);
-
-      return this.data.get(id)!;
-    } finally {
-      this.isFetching = false;
+    if (res.data.collection) {
+      this.rootStore.collections.add(res.data.collection);
     }
+
+    if (res.data.document) {
+      this.rootStore.documents.add(res.data.document);
+    }
+
+    this.sharedCache.set(id, {
+      sharedTree: res.data.sharedTree,
+      team: res.data.team,
+    });
+    this.addPolicies(res.policies);
+
+    return this.data.get(id)!;
   }
 
   @action
@@ -109,31 +103,44 @@ export default class SharesStore extends Store<Share> {
       "collectionId" in params
         ? this.getByCollectionId(params.collectionId)
         : this.getByDocumentId(params.documentId);
-    if (share) {
+
+    // shares received over websockets do not include a policy.
+    if (share && this.rootStore.policies.get(share.id)) {
       return share;
     }
-    this.isFetching = true;
+    const res = await client.post(`/${this.apiEndpoint}.info`, params);
 
-    try {
-      const res = await client.post(`/${this.apiEndpoint}.info`, params);
-
-      if (isUndefined(res)) {
-        return;
-      }
-      invariant(res?.data, "Data should be available");
-      this.addPolicies(res.policies);
-      return res.data.shares.map(this.add);
-    } finally {
-      this.isFetching = false;
+    if (isUndefined(res)) {
+      return;
     }
+    invariant(res?.data, "Data should be available");
+    this.addPolicies(res.policies);
+    return res.data.shares.map(this.add);
   }
+
+  /**
+   * Returns the shares to list in settings that match the query, as filtered
+   * by the shares.list endpoint: published shares created by the user, or all
+   * published shares for an admin. Shares without a loaded policy are left out.
+   *
+   * @param query the search query.
+   * @param user the current user.
+   * @returns the matching shares.
+   */
+  findListedByQuery = (query: string, user: User): Share[] =>
+    this.findByQuery(query).filter(
+      (share) =>
+        share.published &&
+        !!this.rootStore.policies.get(share.id) &&
+        (user.isAdmin || share.createdBy?.id === user.id)
+    );
 
   getByDocumentParents = (document: Document): Share | undefined => {
     const collectionShare = document.collectionId
       ? this.getByCollectionId(document.collectionId)
       : undefined;
 
-    if (collectionShare?.published) {
+    if (collectionShare?.isActive) {
       return collectionShare;
     }
 
@@ -152,7 +159,7 @@ export default class SharesStore extends Store<Share> {
     for (const parentId of parentIds) {
       const share = this.getByDocumentId(parentId);
 
-      if (share?.includeChildDocuments && share.published) {
+      if (share?.includeChildDocuments && share.isActive) {
         return share;
       }
     }
@@ -160,16 +167,16 @@ export default class SharesStore extends Store<Share> {
     return undefined;
   };
 
-  getByCollectionId = (collectionId: string): Share | null | undefined =>
-    find(this.orderedData, (share) => share.collectionId === collectionId);
+  getByCollectionId = (collectionId: string): Share | undefined =>
+    this.orderedData.find((share) => share.collectionId === collectionId);
 
-  getByDocumentId = (documentId: string): Share | null | undefined =>
-    find(this.orderedData, (share) => share.documentId === documentId);
+  getByDocumentId = (documentId: string): Share | undefined =>
+    this.orderedData.find((share) => share.documentId === documentId);
 
   get(id: string): Share | undefined {
     return id
       ? (this.data.get(id) ??
-          this.orderedData.find((share) => id.endsWith(share.urlId)))
+          this.orderedData.find((share) => share.urlId === id))
       : undefined;
   }
 }

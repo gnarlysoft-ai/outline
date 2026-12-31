@@ -1,8 +1,10 @@
 import {
   TrashIcon,
+  AlignLeftIcon,
+  AlignRightIcon,
+  AlignCenterIcon,
   InsertAboveIcon,
   InsertBelowIcon,
-  MoreIcon,
   PaletteIcon,
   TableHeaderRowIcon,
   TableSplitCellsIcon,
@@ -11,20 +13,31 @@ import {
 import type { EditorState } from "prosemirror-state";
 import { CellSelection, selectedRect } from "prosemirror-tables";
 import {
+  canMergeCells,
+  getAllSelectedRows,
   getCellsInRow,
   isMergedCellSelection,
-  isMultipleCellSelection,
 } from "@shared/editor/queries/table";
-import type { MenuItem, NodeAttrMark } from "@shared/editor/types";
-import type { Dictionary } from "~/hooks/useDictionary";
+import { t } from "i18next";
+import type {
+  MenuItem,
+  NodeAttrMark,
+  SelectionContext,
+} from "@shared/editor/types";
 import { ArrowDownIcon, ArrowUpIcon } from "~/components/Icons/ArrowIcon";
 import CircleIcon from "~/components/Icons/CircleIcon";
-import CellBackgroundColorPicker from "../components/CellBackgroundColorPicker";
+import { presetSwatch } from "@shared/utils/color";
+import { cellBackgroundValue } from "@shared/editor/lib/table";
+import { colorLabel } from "./colorLabel";
 import TableCell from "@shared/editor/nodes/TableCell";
 import { DottedCircleIcon } from "~/components/Icons/DottedCircleIcon";
 
 /**
- * Get the set of background colors used in a row
+ * Get the set of background colors used in a row.
+ *
+ * @param state - the current editor state.
+ * @param rowIndex - the row index.
+ * @returns a set of preset values and custom hex colors.
  */
 function getRowColors(state: EditorState, rowIndex: number): Set<string> {
   const colors = new Set<string>();
@@ -39,26 +52,49 @@ function getRowColors(state: EditorState, rowIndex: number): Set<string> {
       (mark: NodeAttrMark) => mark.type === "background"
     );
     if (backgroundMark && backgroundMark.attrs.color) {
-      colors.add(backgroundMark.attrs.color);
+      colors.add(cellBackgroundValue(backgroundMark.attrs.color));
     }
   });
 
   return colors;
 }
 
-export default function tableRowMenuItems(
-  state: EditorState,
-  readOnly: boolean,
-  dictionary: Dictionary,
-  options: {
-    index: number;
-  }
-): MenuItem[] {
-  if (readOnly) {
+/**
+ * Get the set of alignments used across the cells in a row. A cell with no
+ * explicit alignment is treated as "left".
+ *
+ * @param state - the current editor state.
+ * @param rowIndex - the row index.
+ * @returns a set of alignment strings.
+ */
+function getRowAlignments(state: EditorState, rowIndex: number): Set<string> {
+  const alignments = new Set<string>();
+  const cells = getCellsInRow(rowIndex)(state) || [];
+
+  cells.forEach((pos) => {
+    const node = state.doc.nodeAt(pos);
+    if (!node) {
+      return;
+    }
+    alignments.add(node.attrs.alignment ?? "left");
+  });
+
+  return alignments;
+}
+
+/**
+ * Returns menu items for the table row selection toolbar.
+ *
+ * @param ctx - the current selection context.
+ * @returns an array of menu items.
+ */
+export default function tableRowMenuItems(ctx: SelectionContext): MenuItem[] {
+  if (ctx.readOnly) {
     return [];
   }
 
-  const { index } = options;
+  const index = ctx.rowIndex!;
+  const { state } = ctx;
   const { selection } = state;
 
   if (!(selection instanceof CellSelection)) {
@@ -66,10 +102,14 @@ export default function tableRowMenuItems(
   }
 
   const tableMap = selectedRect(state);
+  // Inserting and moving act on a single row, so they are ambiguous when the
+  // selection spans more than one.
+  const isMultipleRows = getAllSelectedRows(state).length > 1;
+  const rowAlignments = getRowAlignments(state, index);
+  const isAlignment = (alignment: string) =>
+    rowAlignments.size === 1 && rowAlignments.has(alignment);
   const rowColors = getRowColors(state, index);
   const hasBackground = rowColors.size > 0;
-  const activeColor =
-    rowColors.size === 1 ? rowColors.values().next().value : null;
   const customColor =
     rowColors.size === 1
       ? [...rowColors].find((c) => !TableCell.isPresetColor(c))
@@ -77,31 +117,62 @@ export default function tableRowMenuItems(
 
   return [
     {
-      tooltip: dictionary.background,
+      label: t("Align"),
+      icon: <AlignCenterIcon />,
+      children: [
+        {
+          name: "setRowAttr",
+          label: t("Align left"),
+          icon: <AlignLeftIcon />,
+          attrs: { index, alignment: "left" },
+          active: () => isAlignment("left"),
+        },
+        {
+          name: "setRowAttr",
+          label: t("Align center"),
+          icon: <AlignCenterIcon />,
+          attrs: { index, alignment: "center" },
+          active: () => isAlignment("center"),
+        },
+        {
+          name: "setRowAttr",
+          label: t("Align right"),
+          icon: <AlignRightIcon />,
+          attrs: { index, alignment: "right" },
+          active: () => isAlignment("right"),
+        },
+      ],
+    },
+    {
+      label: t("Background"),
       icon:
         rowColors.size > 1 ? (
           <CircleIcon color="rainbow" />
         ) : rowColors.size === 1 ? (
-          <CircleIcon color={rowColors.values().next().value} />
+          <CircleIcon
+            retainColor
+            color={presetSwatch(
+              TableCell.presetColors,
+              rowColors.values().next().value
+            )}
+          />
         ) : (
           <PaletteIcon />
         ),
       children: [
-        ...[
-          {
-            name: "toggleRowBackgroundAndCollapseSelection",
-            label: dictionary.none,
-            icon: <DottedCircleIcon retainColor color="transparent" />,
-            active: () => (hasBackground ? false : true),
-            attrs: { color: null },
-          },
-        ],
+        {
+          name: "toggleRowBackgroundAndCollapseSelection",
+          label: t("None"),
+          icon: <DottedCircleIcon color="transparent" />,
+          active: () => (hasBackground ? false : true),
+          attrs: { color: null },
+        },
         ...TableCell.presetColors.map((preset) => ({
           name: "toggleRowBackgroundAndCollapseSelection",
-          label: preset.name,
-          icon: <CircleIcon retainColor color={preset.hex} />,
-          active: () => rowColors.size === 1 && rowColors.has(preset.hex),
-          attrs: { color: preset.hex },
+          label: colorLabel(preset.value),
+          icon: <CircleIcon retainColor color={preset.swatch} />,
+          active: () => rowColors.size === 1 && rowColors.has(preset.value),
+          attrs: { color: preset.value },
         })),
         ...(customColor
           ? [
@@ -114,86 +185,68 @@ export default function tableRowMenuItems(
               },
             ]
           : []),
-        {
-          icon: <CircleIcon retainColor color="rainbow" />,
-          label: "Custom",
-          children: [
-            {
-              content: (
-                <CellBackgroundColorPicker
-                  activeColor={activeColor}
-                  command="toggleRowBackground"
-                />
-              ),
-              preventCloseCondition: () =>
-                !!document.activeElement?.matches(
-                  ".ProseMirror.ProseMirror-focused"
-                ),
-            },
-          ],
-        },
       ],
     },
     {
-      icon: <MoreIcon />,
-      children: [
-        {
-          name: "toggleHeaderRow",
-          label: dictionary.toggleHeader,
-          icon: <TableHeaderRowIcon />,
-          visible: index === 0,
-        },
-        {
-          name: "addRowBefore",
-          label: dictionary.addRowBefore,
-          icon: <InsertAboveIcon />,
-          attrs: { index },
-        },
-        {
-          name: "addRowAfter",
-          label: dictionary.addRowAfter,
-          icon: <InsertBelowIcon />,
-          attrs: { index },
-        },
-        {
-          name: "moveTableRow",
-          label: dictionary.moveRowUp,
-          icon: <ArrowUpIcon />,
-          attrs: { from: index, to: index - 1 },
-          visible: index > 0,
-        },
-        {
-          name: "moveTableRow",
-          label: dictionary.moveRowDown,
-          icon: <ArrowDownIcon />,
-          attrs: { from: index, to: index + 1 },
-          visible: index < tableMap.map.height - 1,
-        },
-        {
-          name: "separator",
-        },
-        {
-          name: "mergeCells",
-          label: dictionary.mergeCells,
-          icon: <TableMergeCellsIcon />,
-          visible: isMultipleCellSelection(state),
-        },
-        {
-          name: "splitCell",
-          label: dictionary.splitCell,
-          icon: <TableSplitCellsIcon />,
-          visible: isMergedCellSelection(state),
-        },
-        {
-          name: "separator",
-        },
-        {
-          name: "deleteRow",
-          label: dictionary.deleteRow,
-          dangerous: true,
-          icon: <TrashIcon />,
-        },
-      ],
+      name: "separator",
+    },
+    {
+      name: "toggleHeaderRow",
+      label: t("Toggle header"),
+      icon: <TableHeaderRowIcon />,
+      visible: index === 0,
+    },
+    {
+      name: "addRowBefore",
+      label: t("Insert before"),
+      icon: <InsertAboveIcon />,
+      attrs: { index },
+      visible: !isMultipleRows,
+    },
+    {
+      name: "addRowAfter",
+      label: t("Insert after"),
+      icon: <InsertBelowIcon />,
+      attrs: { index },
+      visible: !isMultipleRows,
+    },
+    {
+      name: "moveTableRow",
+      label: t("Move up"),
+      icon: <ArrowUpIcon />,
+      attrs: { from: index, to: index - 1 },
+      visible: !isMultipleRows && index > 0,
+    },
+    {
+      name: "moveTableRow",
+      label: t("Move down"),
+      icon: <ArrowDownIcon />,
+      attrs: { from: index, to: index + 1 },
+      visible: !isMultipleRows && index < tableMap.map.height - 1,
+    },
+    {
+      name: "separator",
+    },
+    {
+      name: "mergeCells",
+      label: t("Merge cells"),
+      icon: <TableMergeCellsIcon />,
+      visible: canMergeCells(state),
+    },
+    {
+      name: "splitCell",
+      label: t("Split cell"),
+      icon: <TableSplitCellsIcon />,
+      visible: isMergedCellSelection(state),
+    },
+    {
+      name: "separator",
+    },
+    {
+      name: "deleteRow",
+      label: t("Delete"),
+      dangerous: true,
+      icon: <TrashIcon />,
     },
   ];
 }

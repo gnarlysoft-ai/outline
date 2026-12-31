@@ -5,7 +5,7 @@ import { BackIcon } from "outline-icons";
 import * as React from "react";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
-import { DocumentPermission } from "@shared/types";
+import { DocumentPermission, UserRole } from "@shared/types";
 import type Document from "~/models/Document";
 import Group from "~/models/Group";
 import User from "~/models/User";
@@ -15,15 +15,18 @@ import { createAction } from "~/actions";
 import { UserSection } from "~/actions/sections";
 import useBoolean from "~/hooks/useBoolean";
 import useCurrentTeam from "~/hooks/useCurrentTeam";
+import useCurrentUser from "~/hooks/useCurrentUser";
 import useKeyDown from "~/hooks/useKeyDown";
 import usePolicy from "~/hooks/usePolicy";
 import usePrevious from "~/hooks/usePrevious";
+import useShareDataLoader from "~/hooks/useShareDataLoader";
 import useStores from "~/hooks/useStores";
 import type { Permission } from "~/types";
+import { OwnerSelectValue } from "~/types";
 import { documentPath, urlify } from "~/utils/routeHelpers";
 import { Wrapper, presence } from "../components";
 import { CopyLinkButton } from "../components/CopyLinkButton";
-import { PermissionAction } from "../components/PermissionAction";
+import { InviteFooter } from "../components/InviteFooter";
 import { SearchInput } from "../components/SearchInput";
 import { Suggestions } from "../components/Suggestions";
 import { AccessControlList } from "./AccessControlList";
@@ -35,27 +38,75 @@ type Props = {
   onRequestClose: () => void;
   /** Whether the popover is visible. */
   visible: boolean;
+  /** Whether the share data is currently loading, managed externally. */
+  loading?: boolean;
 };
 
-function SharePopover({ document, onRequestClose, visible }: Props) {
+function SharePopover({
+  document,
+  onRequestClose,
+  visible,
+  loading: externalLoading,
+}: Props) {
   const team = useCurrentTeam();
   const { t } = useTranslation();
   const can = usePolicy(document);
+  const teamCan = usePolicy(team);
+  const inviteRole = teamCan.addGuest ? UserRole.Guest : team.defaultUserRole;
   const { shares } = useStores();
   const share = shares.getByDocumentId(document.id);
   const sharedParent = shares.getByDocumentParents(document);
   const [hasRendered, setHasRendered] = React.useState(visible);
   const { users, userMemberships, groups, groupMemberships } = useStores();
+  const { preload, loading: internalLoading } = useShareDataLoader({
+    document,
+  });
+  const loading = externalLoading ?? internalLoading;
+  const user = useCurrentUser();
   const [query, setQuery] = React.useState("");
   const [picker, showPicker, hidePicker] = useBoolean();
   const [invitedInSession, setInvitedInSession] = React.useState<string[]>([]);
   const [pendingIds, setPendingIds] = React.useState<string[]>([]);
-  const [permission, setPermission] = React.useState<DocumentPermission>(
-    DocumentPermission.Read
-  );
+  const [notify, setNotify] = React.useState(true);
+  const [permission, setPermission] = React.useState<
+    DocumentPermission | typeof OwnerSelectValue
+  >(DocumentPermission.Read);
+
+  // Only existing members and admins can be invited as owners, not groups.
+  const isOwnerCandidate = (id: string) => {
+    const pendingUser = users.get(id);
+    return (
+      !!pendingUser &&
+      (pendingUser.isAdmin || pendingUser.isMember) &&
+      !pendingUser.isSuspended
+    );
+  };
+  const canInviteOwners =
+    !!can.manageOwners && pendingIds.every(isOwnerCandidate);
+
+  // Users can add themselves to a document only as an owner, so they cannot
+  // be selected together with anyone that cannot be an owner.
+  const isSelfPending = pendingIds.includes(user.id);
+  const canAddSelf =
+    !!can.manageOwners &&
+    (user.isAdmin || user.isMember) &&
+    !document.ownerIds.includes(user.id) &&
+    (isSelfPending || pendingIds.every(isOwnerCandidate));
+  const invitePermission =
+    isSelfPending && canInviteOwners
+      ? OwnerSelectValue
+      : permission === OwnerSelectValue && !canInviteOwners
+        ? DocumentPermission.Admin
+        : permission;
+  const isOwnerInvite = invitePermission === OwnerSelectValue;
+  const membershipPermission =
+    invitePermission === OwnerSelectValue
+      ? DocumentPermission.Admin
+      : invitePermission;
 
   const prevPendingIds = usePrevious(pendingIds);
 
+  const wrapperRef = React.useRef<HTMLDivElement | null>(null);
   const suggestionsRef = React.useRef<HTMLDivElement | null>(null);
   const searchInputRef = React.useRef<HTMLInputElement | null>(null);
 
@@ -79,18 +130,29 @@ function SharePopover({ document, onRequestClose, visible }: Props) {
     }
   );
 
-  // Fetch sharefocus the link button when the popover is opened
+  // Move focus into the popover to account for lazy-loading
+  React.useLayoutEffect(() => {
+    if (!hasRendered) {
+      return;
+    }
+
+    (searchInputRef.current ?? wrapperRef.current)?.focus();
+  }, [hasRendered]);
+
   React.useEffect(() => {
     if (visible) {
-      void document.share();
+      if (externalLoading === undefined) {
+        preload();
+      }
       setHasRendered(true);
     }
-  }, [document, hidePicker, visible]);
+  }, [visible, externalLoading, preload]);
 
   // Hide the picker when the popover is closed
   React.useEffect(() => {
     if (visible) {
       setPendingIds([]);
+      setNotify(true);
       hidePicker();
     }
   }, [hidePicker, visible]);
@@ -131,7 +193,9 @@ function SharePopover({ document, onRequestClose, visible }: Props) {
                   {
                     email: idOrEmail,
                     name: idOrEmail,
-                    role: team.defaultUserRole,
+                    role: team.isTeamDomain(idOrEmail)
+                      ? team.defaultUserRole
+                      : inviteRole,
                   },
                 ]);
                 user = response[0];
@@ -144,7 +208,9 @@ function SharePopover({ document, onRequestClose, visible }: Props) {
                 await userMemberships.create({
                   documentId: document.id,
                   userId: user.id,
-                  permission,
+                  permission: membershipPermission,
+                  owner: isOwnerInvite || undefined,
+                  notify,
                 });
                 return user;
               }
@@ -153,7 +219,8 @@ function SharePopover({ document, onRequestClose, visible }: Props) {
                 await groupMemberships.create({
                   documentId: document.id,
                   groupId: group.id,
-                  permission,
+                  permission: membershipPermission,
+                  notify,
                 });
                 return group;
               }
@@ -222,15 +289,18 @@ function SharePopover({ document, onRequestClose, visible }: Props) {
       hidePicker,
       userMemberships,
       pendingIds,
-      permission,
+      membershipPermission,
+      isOwnerInvite,
+      notify,
       t,
-      team.defaultUserRole,
+      inviteRole,
+      team,
       users,
     ]
   );
 
   const handleQuery = React.useCallback(
-    (event) => {
+    (event: React.ChangeEvent<HTMLInputElement>) => {
       showPicker();
       setQuery(event.target.value);
     },
@@ -287,20 +357,32 @@ function SharePopover({ document, onRequestClose, visible }: Props) {
   const permissions = React.useMemo(
     () =>
       [
-        {
-          label: t("View only"),
-          value: DocumentPermission.Read,
-        },
-        {
-          label: t("Can edit"),
-          value: DocumentPermission.ReadWrite,
-        },
-        {
-          label: t("Manage"),
-          value: DocumentPermission.Admin,
-        },
+        ...(isSelfPending
+          ? []
+          : [
+              {
+                label: t("View only"),
+                value: DocumentPermission.Read,
+              },
+              {
+                label: t("Can edit"),
+                value: DocumentPermission.ReadWrite,
+              },
+              {
+                label: t("Manage"),
+                value: DocumentPermission.Admin,
+              },
+            ]),
+        ...(canInviteOwners
+          ? [
+              {
+                label: t("Owner"),
+                value: OwnerSelectValue,
+              },
+            ]
+          : []),
       ] as Permission[],
-    [t]
+    [t, canInviteOwners, isSelfPending]
   );
 
   if (!hasRendered) {
@@ -326,17 +408,7 @@ function SharePopover({ document, onRequestClose, visible }: Props) {
     </>
   );
 
-  const rightButton = picker ? (
-    pendingIds.length ? (
-      <PermissionAction
-        key="invite"
-        permission={permission}
-        permissions={permissions}
-        action={inviteAction}
-        onChange={(value: DocumentPermission) => setPermission(value)}
-      />
-    ) : null
-  ) : (
+  const rightButton = picker ? null : (
     <CopyLinkButton
       key="copy-link"
       url={urlify(documentPath(document))}
@@ -345,7 +417,7 @@ function SharePopover({ document, onRequestClose, visible }: Props) {
   );
 
   return (
-    <Wrapper>
+    <Wrapper ref={wrapperRef} tabIndex={-1}>
       {can.manageUsers && (
         <SearchInput
           ref={searchInputRef}
@@ -362,11 +434,28 @@ function SharePopover({ document, onRequestClose, visible }: Props) {
         <Suggestions
           ref={suggestionsRef}
           document={document}
+          includeSelf={canAddSelf}
+          ownersOnly={isSelfPending}
           query={query}
           pendingIds={pendingIds}
           addPendingId={handleAddPendingId}
           removePendingId={handleRemovePendingId}
           onEscape={handleEscape}
+        />
+      )}
+
+      {picker && pendingIds.length > 0 && (
+        <InviteFooter
+          pendingIds={pendingIds}
+          permission={invitePermission}
+          permissions={permissions}
+          action={inviteAction}
+          onChange={(value: DocumentPermission | typeof OwnerSelectValue) =>
+            setPermission(value)
+          }
+          notify={notify}
+          onNotifyChange={setNotify}
+          notifyDisabled={isOwnerInvite}
         />
       )}
 
@@ -377,6 +466,7 @@ function SharePopover({ document, onRequestClose, visible }: Props) {
           share={share}
           sharedParent={sharedParent}
           visible={visible}
+          loading={loading}
           onRequestClose={onRequestClose}
         />
       </div>

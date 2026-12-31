@@ -1,20 +1,18 @@
-import JSZip from "jszip";
 import type { NavigationNode } from "@shared/types";
 import { FileOperationFormat } from "@shared/types";
-import type { Collection, FileOperation } from "@server/models";
+import type { Collection, FileOperation, User } from "@server/models";
 import type { Document } from "@server/models";
 import ExportDocumentTreeTask from "./ExportDocumentTreeTask";
 
 export default class ExportMarkdownZipTask extends ExportDocumentTreeTask {
   public async exportCollections(
     collections: Collection[],
-    fileOperation: FileOperation
+    fileOperation: FileOperation,
+    user: User
   ) {
-    const zip = new JSZip();
-
     return await this.addCollectionsToArchive(
-      zip,
       collections,
+      user,
       FileOperationFormat.MarkdownZip,
       fileOperation.options?.includeAttachments
     );
@@ -22,15 +20,14 @@ export default class ExportMarkdownZipTask extends ExportDocumentTreeTask {
 
   public async exportDocument(
     document: Document,
-    documentStructure: NavigationNode[]
+    documentStructure: NavigationNode[],
+    includeAttachments: boolean
   ): Promise<string> {
-    const zip = new JSZip();
-
     return await this.addDocumentToArchive({
       document,
       documentStructure,
       format: FileOperationFormat.MarkdownZip,
-      zip,
+      includeAttachments,
     });
   }
 }

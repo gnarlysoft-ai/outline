@@ -1,7 +1,6 @@
 import crypto from "node:crypto";
 import { addHours, addMinutes, subMinutes } from "date-fns";
 import JWT from "jsonwebtoken";
-import type { Context } from "koa";
 import type {
   Transaction,
   SaveOptions,
@@ -9,7 +8,7 @@ import type {
   InferAttributes,
   InferCreationAttributes,
 } from "sequelize";
-import { QueryTypes, Op } from "sequelize";
+import { QueryTypes, Op, Sequelize } from "sequelize";
 import { type InstanceUpdateOptions } from "sequelize";
 import {
   Table,
@@ -50,23 +49,27 @@ import type { locales } from "@shared/utils/date";
 import { UserValidation } from "@shared/validations";
 import env from "@server/env";
 import DeleteAttachmentTask from "@server/queues/tasks/DeleteAttachmentTask";
-import type { APIContext } from "@server/types";
+import { LockHelper } from "@server/storage/LockHelper";
+import { afterCommit } from "@server/storage/transaction";
+import type { Context, AppContext } from "@server/types";
+import { toHookContext } from "@server/context";
 import { VerificationCode } from "@server/utils/VerificationCode";
 import parseAttachmentIds from "@server/utils/parseAttachmentIds";
 import { CacheHelper } from "@server/utils/CacheHelper";
+import { normalizeIp } from "@server/utils/ip";
 import { RedisPrefixHelper } from "@server/utils/RedisPrefixHelper";
 import { ValidationError } from "../errors";
 import Attachment from "./Attachment";
 import AuthenticationProvider from "./AuthenticationProvider";
 import Collection from "./Collection";
 import Group from "./Group";
+import GroupUser from "./GroupUser";
 import Team from "./Team";
 import UserAuthentication from "./UserAuthentication";
 import UserMembership from "./UserMembership";
 import UserPasskey from "./UserPasskey";
 import ParanoidModel from "./base/ParanoidModel";
 import Encrypted from "./decorators/Encrypted";
-import Fix from "./decorators/Fix";
 import IsUrlOrRelativePath from "./validators/IsUrlOrRelativePath";
 import Length from "./validators/Length";
 import NotContainsUrl from "./validators/NotContainsUrl";
@@ -81,6 +84,7 @@ export enum UserFlag {
   Desktop = "desktop",
   DesktopWeb = "desktopWeb",
   MobileWeb = "mobileWeb",
+  MCP = "mcp",
   AvatarUpdated = "avatarUpdated",
 }
 
@@ -130,7 +134,6 @@ export enum UserFlag {
   },
 }))
 @Table({ tableName: "users", modelName: "user" })
-@Fix
 class User extends ParanoidModel<
   InferAttributes<User>,
   Partial<InferCreationAttributes<User>>
@@ -141,7 +144,7 @@ class User extends ParanoidModel<
     max: UserValidation.maxEmailLength,
     msg: `User email must be between 1 and ${UserValidation.maxEmailLength} characters`,
   })
-  @Column
+  @Column(DataType.STRING)
   email: string | null;
 
   @NotContainsUrl
@@ -150,7 +153,7 @@ class User extends ParanoidModel<
     max: UserValidation.maxNameLength,
     msg: `User name must be between 1 and ${UserValidation.maxNameLength} characters`,
   })
-  @Column
+  @Column(DataType.STRING)
   name: string;
 
   @Default(UserRole.Member)
@@ -162,32 +165,44 @@ class User extends ParanoidModel<
   jwtSecret: string;
 
   @IsDate
-  @Column
+  @Column(DataType.DATE)
   @SkipChangeset
   lastActiveAt: Date | null;
 
   @IsIP
-  @Column
   @SkipChangeset
-  lastActiveIp: string | null;
+  @Column(DataType.STRING)
+  get lastActiveIp(): string | null {
+    return this.getDataValue("lastActiveIp");
+  }
+
+  set lastActiveIp(value: string | null) {
+    this.setDataValue("lastActiveIp", normalizeIp(value));
+  }
 
   @IsDate
-  @Column
+  @Column(DataType.DATE)
   @SkipChangeset
   lastSignedInAt: Date | null;
 
   @IsIP
-  @Column
   @SkipChangeset
-  lastSignedInIp: string | null;
+  @Column(DataType.STRING)
+  get lastSignedInIp(): string | null {
+    return this.getDataValue("lastSignedInIp");
+  }
+
+  set lastSignedInIp(value: string | null) {
+    this.setDataValue("lastSignedInIp", normalizeIp(value));
+  }
 
   @IsDate
-  @Column
+  @Column(DataType.DATE)
   @SkipChangeset
   lastSigninEmailSentAt: Date | null;
 
   @IsDate
-  @Column
+  @Column(DataType.DATE)
   suspendedAt: Date | null;
 
   @Column(DataType.JSONB)
@@ -428,7 +443,7 @@ class User extends ParanoidModel<
   };
 
   /**
-   * Returns the value of the givem preference
+   * Returns the value of the given preference
    *
    * @param preference The user preference to retrieve
    * @returns The preference value if set, else the default value.
@@ -466,108 +481,40 @@ class User extends ParanoidModel<
     (await this.groups(options)).map((g) => g.id);
 
   /**
-   * Returns the user's active collection ids. This includes collections the user
-   * has access to through group memberships.
+   * Returns the ids of the collections whose documents the user can read.
    *
-   * @param options Additional options to pass to the find
-   * @returns An array of collection ids
+   * @param options find options, set `skipCache` to bypass the cache.
+   * @returns a promise that resolves to the collection ids.
    */
-  public collectionIds = async (options: FindOptions<Collection> = {}) => {
-    const hasOptions =
-      options.transaction || options.paranoid === false || options.lock;
+  public collectionIds = (
+    options: FindOptions<Collection> & { skipCache?: boolean } = {}
+  ) => Collection.accessibleIds(this, options);
 
-    const fetchCollectionIds = async () => {
-      const collectionStubs = await Collection.findAll({
-        attributes: ["id"],
-        where: {
-          teamId: this.teamId,
-          [Op.or]: [
-            ...(this.isGuest
-              ? []
-              : [
-                  {
-                    permission: {
-                      [Op.in]: Object.values(CollectionPermission),
-                    },
-                  },
-                ]),
-            {
-              "$memberships.id$": { [Op.ne]: null },
-            },
-            {
-              "$groupMemberships.id$": { [Op.ne]: null },
-            },
-          ],
-        },
-        include: [
-          {
-            association: "memberships",
-            attributes: [],
-            required: false,
-            where: {
-              userId: this.id,
-            },
-          },
-          {
-            association: "groupMemberships",
-            attributes: [],
-            required: false,
-            include: [
-              {
-                association: "group",
-                attributes: [],
-                required: true,
-                include: [
-                  {
-                    association: "groupUsers",
-                    attributes: [],
-                    required: true,
-                    where: {
-                      userId: this.id,
-                    },
-                  },
-                ],
-              },
-            ],
-          },
-        ],
-        paranoid: true,
-        ...options,
-      });
-
-      return Array.from(new Set(collectionStubs.map((c) => c.id)));
-    };
-
-    if (hasOptions) {
-      return fetchCollectionIds();
-    }
-
-    return (
-      (await CacheHelper.getDataOrSet<string[]>(
-        RedisPrefixHelper.getUserCollectionIdsKey(this.id),
-        fetchCollectionIds,
-        10
-      )) ?? []
-    );
-  };
-
-  updateActiveAt = async (ctx: Context, force = false) => {
-    const { ip } = ctx.request;
+  /**
+   * Updates the lastActiveAt timestamp, at most once every five minutes.
+   *
+   * @param ctx the request context, if any, used to record the IP and client.
+   * @param force whether to update even if the last update was recent.
+   * @returns a promise that resolves with the updated user.
+   */
+  updateActiveAt = async (ctx?: AppContext, force = false) => {
     const fiveMinutesAgo = subMinutes(new Date(), 5);
 
     // ensure this is updated only every few minutes otherwise
     // we'll be constantly writing to the DB as API requests happen
     if (!this.lastActiveAt || this.lastActiveAt < fiveMinutesAgo || force) {
       this.lastActiveAt = new Date();
-      this.lastActiveIp = ip;
+      if (ctx) {
+        this.lastActiveIp = ctx.request.ip;
+      }
     }
 
     // Track the clients each user is using
-    if (ctx.userAgent?.source.includes("Outline/")) {
+    if (ctx?.userAgent?.source.includes("Outline/")) {
       this.setFlag(UserFlag.Desktop);
-    } else if (ctx.userAgent?.isDesktop) {
+    } else if (ctx?.userAgent?.isDesktop) {
       this.setFlag(UserFlag.DesktopWeb);
-    } else if (ctx.userAgent?.isMobile) {
+    } else if (ctx?.userAgent?.isMobile) {
       this.setFlag(UserFlag.MobileWeb);
     }
 
@@ -577,13 +524,13 @@ class User extends ParanoidModel<
     });
   };
 
-  updateSignedIn = (ctx: Context | APIContext) => {
+  updateSignedIn = (ctx: AppContext | Context) => {
     const now = new Date();
     this.lastActiveAt = now;
     this.lastActiveIp = ctx.request.ip;
     this.lastSignedInAt = now;
     this.lastSignedInIp = ctx.request.ip;
-    return this.save({ hooks: false, transaction: ctx.state.transaction });
+    return this.save({ hooks: false, transaction: ctx.transaction });
   };
 
   /**
@@ -606,7 +553,7 @@ class User extends ParanoidModel<
    * @param service The authentication service used to generate the token, if applicable
    * @returns The session token
    */
-  getJwtToken = (expiresAt?: Date, service?: string) =>
+  getSessionToken = (expiresAt?: Date, service?: string) =>
     JWT.sign(
       {
         id: this.id,
@@ -654,13 +601,14 @@ class User extends ParanoidModel<
     );
 
   /**
-   * Returns a temporary token that is only used for logging in from an email
-   * It can only be used to sign in once and has a medium length expiry
+   * Returns a temporary token that is only used for logging in from an email.
+   * It can only be used to sign in once, from the IP address that requested
+   * it, and expires after 10 minutes.
    *
    * @param ctx The request context, used to get the IP address of the request
    * @returns The email signin token
    */
-  getEmailSigninToken = (ctx: Context) =>
+  getEmailSigninToken = (ctx: AppContext) =>
     JWT.sign(
       {
         id: this.id,
@@ -683,7 +631,7 @@ class User extends ParanoidModel<
     }
 
     const code = VerificationCode.generate();
-    await VerificationCode.store(this.email, code);
+    await VerificationCode.store(this.teamId, this.email, code);
     return code;
   };
 
@@ -729,6 +677,14 @@ class User extends ParanoidModel<
     model: User,
     { transaction }: { transaction: Transaction }
   ) {
+    // Serialize concurrent deletion within the team, otherwise every request
+    // can read the same count and pass the check.
+    await LockHelper.acquire(
+      model.sequelize,
+      `users:${model.teamId}`,
+      transaction
+    );
+
     const usersCount = await this.count({
       where: {
         teamId: model.teamId,
@@ -752,10 +708,19 @@ class User extends ParanoidModel<
       return;
     }
 
+    // Shares the lock name with the check above, so both counts are taken
+    // against a settled team.
+    await LockHelper.acquire(
+      model.sequelize,
+      `users:${model.teamId}`,
+      transaction
+    );
+
     const otherAdminsCount = await this.count({
       where: {
         teamId: model.teamId,
         role: UserRole.Admin,
+        suspendedAt: null,
         id: {
           [Op.ne]: model.id,
         },
@@ -800,16 +765,29 @@ class User extends ParanoidModel<
     options: InstanceUpdateOptions<InferAttributes<User>>
   ) {
     const previousRole = model.previous("role");
-
-    if (
+    const isDemoted =
       model.changed("role") &&
-      previousRole === UserRole.Admin &&
-      UserRoleHelper.isRoleLower(model.role, UserRole.Admin)
-    ) {
+      UserRoleHelper.isRoleLower(model.role, UserRole.Admin);
+    const isSuspended =
+      model.changed("suspendedAt") &&
+      !model.previous("suspendedAt") &&
+      !!model.suspendedAt;
+
+    if (previousRole === UserRole.Admin && (isDemoted || isSuspended)) {
+      // Shares the lock name with the deletion checks, so a demotion,
+      // suspension or deletion cannot each count the other account as the
+      // remaining admin.
+      await LockHelper.acquire(
+        model.sequelize,
+        `users:${model.teamId}`,
+        options.transaction
+      );
+
       const { count } = await this.findAndCountAll({
         where: {
           teamId: model.teamId,
           role: UserRole.Admin,
+          suspendedAt: null,
           id: {
             [Op.ne]: model.id,
           },
@@ -850,6 +828,61 @@ class User extends ParanoidModel<
     }
   }
 
+  // When a user's role changes their set of accessible collections may also
+  // change, so invalidate the cached collection ids.
+  @AfterUpdate
+  static async invalidateCollectionIdsAfterRoleChange(
+    model: User,
+    options: InstanceUpdateOptions<InferAttributes<User>>
+  ) {
+    if (!model.changed("role")) {
+      return;
+    }
+
+    await afterCommit(options.transaction, () =>
+      CacheHelper.removeData(
+        RedisPrefixHelper.getUserCollectionIdsKey(model.id)
+      )
+    );
+  }
+
+  // When a user's suspension state changes, invalidate the cached member count
+  // for every group they belong to so the count reflects only active members.
+  @AfterUpdate
+  static async invalidateGroupMemberCount(
+    model: User,
+    options: InstanceUpdateOptions<InferAttributes<User>>
+  ) {
+    if (!model.changed("suspendedAt")) {
+      return;
+    }
+
+    const groupUsers = await GroupUser.findAll({
+      attributes: ["groupId"],
+      where: { userId: model.id },
+      transaction: options.transaction,
+      raw: true,
+    });
+
+    const groupIds = [
+      ...new Set(groupUsers.map((groupUser) => groupUser.groupId)),
+    ];
+
+    if (!groupIds.length) {
+      return;
+    }
+
+    await afterCommit(options.transaction, () =>
+      Promise.all(
+        groupIds.map((groupId) =>
+          CacheHelper.removeData(
+            RedisPrefixHelper.getCounterCacheKey("Group", "members", groupId)
+          )
+        )
+      )
+    );
+  }
+
   @AfterUpdate
   static deletePreviousAvatar = async (model: User) => {
     const previousAvatarUrl = model.previous("avatarUrl");
@@ -876,17 +909,26 @@ class User extends ParanoidModel<
     }
   };
 
-  static findByEmail = async function (ctx: APIContext, email: string) {
+  static findByEmail = async function (
+    this: typeof User,
+    ctx: Context,
+    email: string
+  ) {
     return this.findOne({
       where: {
-        teamId: ctx.state.auth.user.teamId,
-        email: email.trim().toLowerCase(),
+        teamId: ctx.auth.user.teamId,
+        [Op.and]: [
+          Sequelize.where(
+            Sequelize.fn("lower", Sequelize.col("email")),
+            email.trim().toLowerCase()
+          ),
+        ],
       },
-      ...ctx.context,
+      ...toHookContext(ctx),
     });
   };
 
-  static getCounts = async function (teamId: string) {
+  static getCounts = async function (this: typeof User, teamId: string) {
     const countSql = `
       SELECT
         COUNT(CASE WHEN "suspendedAt" IS NOT NULL THEN 1 END) as "suspendedCount",
@@ -899,7 +941,14 @@ class User extends ParanoidModel<
       WHERE "deletedAt" IS NULL
       AND "teamId" = :teamId
     `;
-    const [results] = await this.sequelize.query(countSql, {
+    const [counts] = await this.sequelize!.query<{
+      activeCount: string;
+      adminCount: string;
+      invitedCount: string;
+      suspendedCount: string;
+      viewerCount: string;
+      count: string;
+    }>(countSql, {
       type: QueryTypes.SELECT,
       replacements: {
         teamId,
@@ -907,15 +956,6 @@ class User extends ParanoidModel<
         roleViewer: UserRole.Viewer,
       },
     });
-
-    const counts: {
-      activeCount: string;
-      adminCount: string;
-      invitedCount: string;
-      suspendedCount: string;
-      viewerCount: string;
-      count: string;
-    } = results;
 
     return {
       active: parseInt(counts.activeCount),

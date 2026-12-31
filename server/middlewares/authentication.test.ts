@@ -1,4 +1,4 @@
-import type { DefaultState } from "koa";
+import { errToString } from "@shared/utils/error";
 import { randomString } from "@shared/random";
 import { Scope } from "@shared/types";
 import {
@@ -8,120 +8,144 @@ import {
   buildApiKey,
   buildOAuthAuthentication,
 } from "@server/test/factories";
+import { buildMockContext } from "@server/test/support";
 import { AuthenticationType } from "@server/types";
 import auth from "./authentication";
 
 describe("Authentication middleware", () => {
   describe("with session JWT", () => {
     it("should authenticate with correct session token", async () => {
-      const state = {} as DefaultState;
       const user = await buildUser();
       const authMiddleware = auth();
-      await authMiddleware(
-        {
-          // @ts-expect-error mock request
-          request: {
-            get: jest.fn(() => `Bearer ${user.getJwtToken()}`),
-          },
-          state,
-          cache: {},
+      const ctx = buildMockContext({
+        request: {
+          get: vi.fn(() => `Bearer ${user.getSessionToken()}`),
         },
-        jest.fn()
-      );
-      expect(state.auth.user.id).toEqual(user.id);
+        cache: {},
+      });
+      await authMiddleware(ctx, vi.fn());
+      expect(ctx.auth?.user.id).toEqual(user.id);
     });
 
     it("should return error with invalid session token", async () => {
-      const state = {} as DefaultState;
       const user = await buildUser();
       const authMiddleware = auth();
 
       try {
-        await authMiddleware(
-          {
-            // @ts-expect-error mock request
-            request: {
-              get: jest.fn(() => `Bearer ${user.getJwtToken()}error`),
-            },
-            state,
-            cache: {},
+        const ctx = buildMockContext({
+          request: {
+            get: vi.fn(() => `Bearer ${user.getSessionToken()}error`),
           },
-          jest.fn()
-        );
+          cache: {},
+        });
+        await authMiddleware(ctx, vi.fn());
       } catch (e) {
-        expect(e.message).toBe("Invalid token");
+        expect(errToString(e)).toBe("Invalid token");
       }
     });
 
     it("should return error if AuthenticationType mismatches", async () => {
-      const state = {} as DefaultState;
       const user = await buildUser();
       const authMiddleware = auth({
         type: AuthenticationType.API,
       });
 
       try {
-        await authMiddleware(
-          {
-            // @ts-expect-error mock request
-            request: {
-              get: jest.fn(() => `Bearer ${user.getJwtToken()}`),
-            },
-            state,
-            cache: {},
+        const ctx = buildMockContext({
+          request: {
+            get: vi.fn(() => `Bearer ${user.getSessionToken()}`),
           },
-          jest.fn()
-        );
+          cache: {},
+        });
+        await authMiddleware(ctx, vi.fn());
       } catch (e) {
-        expect(e.message).toBe("Invalid authentication type");
+        expect(errToString(e)).toBe("Invalid authentication type");
       }
     });
   });
 
   describe("with API key", () => {
     it("should authenticate user with valid API key", async () => {
-      const state = {} as DefaultState;
       const user = await buildUser();
       const authMiddleware = auth();
       const key = await buildApiKey({ userId: user.id });
-      await authMiddleware(
-        {
-          // @ts-expect-error mock request
-          request: {
-            get: jest.fn(() => `Bearer ${key.value}`),
-          },
-          state,
-          cache: {},
+      const ctx = buildMockContext({
+        request: {
+          get: vi.fn(() => `Bearer ${key.value}`),
         },
-        jest.fn()
-      );
-      expect(state.auth.user.id).toEqual(user.id);
+        cache: {},
+      });
+      await authMiddleware(ctx, vi.fn());
+      expect(ctx.auth?.user.id).toEqual(user.id);
     });
+    it("should authenticate with global read scope on read endpoints", async () => {
+      const user = await buildUser();
+      const authMiddleware = auth();
+      const key = await buildApiKey({
+        userId: user.id,
+        scope: [Scope.Read],
+      });
+
+      const ctx = buildMockContext({
+        originalUrl: "/api/auth.info",
+        request: {
+          url: "/auth.info",
+          get: vi.fn(() => `Bearer ${key.value}`),
+        },
+        cache: {},
+      });
+
+      await authMiddleware(ctx, vi.fn());
+      expect(ctx.auth?.user.id).toEqual(user.id);
+    });
+
+    it("should return 403 authorization error when scope does not match", async () => {
+      const user = await buildUser();
+      const authMiddleware = auth();
+      const key = await buildApiKey({
+        userId: user.id,
+        scope: [Scope.Read],
+      });
+
+      try {
+        const ctx = buildMockContext({
+          originalUrl: "/api/documents.create",
+          request: {
+            url: "/documents.create",
+            get: vi.fn(() => `Bearer ${key.value}`),
+          },
+          cache: {},
+        });
+        await authMiddleware(ctx, vi.fn());
+        throw new Error("Expected error to be thrown");
+      } catch (e) {
+        expect(e).toHaveProperty("status", 403);
+        expect(e).toHaveProperty("id", "authorization_error");
+        expect(errToString(e)).toContain(
+          "does not have access to this resource"
+        );
+      }
+    });
+
     it("should return error with invalid API key", async () => {
-      const state = {} as DefaultState;
       const authMiddleware = auth();
 
       try {
-        await authMiddleware(
-          {
-            // @ts-expect-error mock request
-            request: {
-              get: jest.fn(() => `Bearer ${randomString(38)}`),
-            },
-            state,
-            cache: {},
+        const ctx = buildMockContext({
+          request: {
+            get: vi.fn(() => `Bearer ${randomString(38)}`),
           },
-          jest.fn()
-        );
+          cache: {},
+        });
+        await authMiddleware(ctx, vi.fn());
       } catch (e) {
-        expect(e.message).toBe("Invalid API key");
+        expect(errToString(e)).toBe("Invalid API key");
       }
     });
   });
 
   describe("with OAuth access token", () => {
     it("should authenticate user with valid OAuth access token", async () => {
-      const state = {} as DefaultState;
       const user = await buildUser();
       const authMiddleware = auth();
       const authentication = await buildOAuthAuthentication({
@@ -129,24 +153,20 @@ describe("Authentication middleware", () => {
         scope: [Scope.Read],
       });
 
-      await authMiddleware(
-        {
-          originalUrl: "/api/users.info",
-          // @ts-expect-error mock request
-          request: {
-            url: "/users.info",
-            get: jest.fn(() => `Bearer ${authentication.accessToken}`),
-          },
-          state,
-          cache: {},
+      const ctx = buildMockContext({
+        originalUrl: "/api/users.info",
+        request: {
+          url: "/users.info",
+          get: vi.fn(() => `Bearer ${authentication.accessToken}`),
         },
-        jest.fn()
-      );
-      expect(state.auth.user.id).toEqual(user.id);
+        cache: {},
+      });
+
+      await authMiddleware(ctx, vi.fn());
+      expect(ctx.auth?.user.id).toEqual(user.id);
     });
 
     it("should return error with invalid scope", async () => {
-      const state = {} as DefaultState;
       const user = await buildUser();
       const authMiddleware = auth();
       const authentication = await buildOAuthAuthentication({
@@ -155,26 +175,23 @@ describe("Authentication middleware", () => {
       });
 
       try {
-        await authMiddleware(
-          {
-            originalUrl: "/api/documents.create",
-            // @ts-expect-error mock request
-            request: {
-              url: "/documents.create",
-              get: jest.fn(() => `Bearer ${authentication.accessToken}`),
-            },
-            state,
-            cache: {},
+        const ctx = buildMockContext({
+          originalUrl: "/api/documents.create",
+          request: {
+            url: "/documents.create",
+            get: vi.fn(() => `Bearer ${authentication.accessToken}`),
           },
-          jest.fn()
-        );
+          cache: {},
+        });
+        await authMiddleware(ctx, vi.fn());
       } catch (e) {
-        expect(e.message).toContain("does not have access to this resource");
+        expect(errToString(e)).toContain(
+          "does not have access to this resource"
+        );
       }
     });
 
     it("should return error with OAuth access token in body", async () => {
-      const state = {} as DefaultState;
       const user = await buildUser();
       const authMiddleware = auth();
       const authentication = await buildOAuthAuthentication({
@@ -182,24 +199,20 @@ describe("Authentication middleware", () => {
         scope: [Scope.Read],
       });
       try {
-        await authMiddleware(
-          {
-            originalUrl: "/api/users.info",
-            request: {
-              url: "/users.info",
-              // @ts-expect-error mock request
-              get: jest.fn(() => null),
-              body: {
-                token: authentication.accessToken,
-              },
+        const ctx = buildMockContext({
+          originalUrl: "/api/users.info",
+          request: {
+            url: "/users.info",
+            get: vi.fn(() => null),
+            body: {
+              token: authentication.accessToken,
             },
-            state,
-            cache: {},
           },
-          jest.fn()
-        );
+          cache: {},
+        });
+        await authMiddleware(ctx, vi.fn());
       } catch (e) {
-        expect(e.message).toContain(
+        expect(errToString(e)).toContain(
           "must be passed in the Authorization header"
         );
       }
@@ -207,72 +220,123 @@ describe("Authentication middleware", () => {
   });
 
   it("should return error message if no auth token is available", async () => {
-    const state = {} as DefaultState;
     const authMiddleware = auth();
 
     try {
-      await authMiddleware(
-        {
-          // @ts-expect-error mock request
-          request: {
-            get: jest.fn(() => "error"),
-          },
-          state,
-          cache: {},
+      const ctx = buildMockContext({
+        request: {
+          get: vi.fn(() => "error"),
         },
-        jest.fn()
-      );
+        cache: {},
+      });
+      await authMiddleware(ctx, vi.fn());
     } catch (e) {
-      expect(e.message).toBe(
+      expect(errToString(e)).toBe(
         'Bad Authorization header format. Format is "Authorization: Bearer <token>"'
       );
     }
   });
 
-  it("should allow passing auth token as a GET param", async () => {
-    const state = {} as DefaultState;
+  it("should allow passing session token in a cookie", async () => {
     const user = await buildUser();
     const authMiddleware = auth();
-    await authMiddleware(
-      {
-        request: {
-          // @ts-expect-error mock request
-          get: jest.fn(() => null),
-          query: {
-            token: user.getJwtToken(),
-          },
-        },
-        state,
-        cache: {},
+    const ctx = buildMockContext({
+      request: {
+        get: vi.fn(() => null),
       },
-      jest.fn()
-    );
-    expect(state.auth.user.id).toEqual(user.id);
+      cookies: {
+        get: vi.fn(() => user.getSessionToken()),
+      },
+      cache: {},
+    });
+    await authMiddleware(ctx, vi.fn());
+    expect(ctx.auth?.user.id).toEqual(user.id);
   });
 
-  it("should allow passing auth token in body params", async () => {
-    const state = {} as DefaultState;
+  it("should return error with session token as a GET param", async () => {
     const user = await buildUser();
     const authMiddleware = auth();
-    await authMiddleware(
-      {
-        request: {
-          // @ts-expect-error mock request
-          get: jest.fn(() => null),
-          body: {
-            token: user.getJwtToken(),
+
+    await expect(
+      authMiddleware(
+        buildMockContext({
+          request: {
+            get: vi.fn(() => null),
+            query: {
+              token: user.getSessionToken(),
+            },
           },
-        },
-        state,
-        cache: {},
-      },
-      jest.fn()
+          cache: {},
+        }),
+        vi.fn()
+      )
+    ).rejects.toThrow(
+      "Session token must be passed in the cookie or Authorization header"
     );
-    expect(state.auth.user.id).toEqual(user.id);
+  });
+
+  it("should return error with session token in body params", async () => {
+    const user = await buildUser();
+    const authMiddleware = auth();
+
+    await expect(
+      authMiddleware(
+        buildMockContext({
+          request: {
+            get: vi.fn(() => null),
+            body: {
+              token: user.getSessionToken(),
+            },
+          },
+          cache: {},
+        }),
+        vi.fn()
+      )
+    ).rejects.toThrow(
+      "Session token must be passed in the cookie or Authorization header"
+    );
+  });
+
+  it("should not accept transfer token as a GET param", async () => {
+    const user = await buildUser();
+    const authMiddleware = auth();
+
+    await expect(
+      authMiddleware(
+        buildMockContext({
+          request: {
+            get: vi.fn(() => null),
+            query: {
+              token: user.getTransferToken(),
+            },
+          },
+          cache: {},
+        }),
+        vi.fn()
+      )
+    ).rejects.toThrow(
+      "Session token must be passed in the cookie or Authorization header"
+    );
+  });
+
+  it("should not accept transfer token in the Authorization header", async () => {
+    const user = await buildUser();
+    const authMiddleware = auth();
+
+    await expect(
+      authMiddleware(
+        buildMockContext({
+          request: {
+            get: vi.fn(() => `Bearer ${user.getTransferToken()}`),
+          },
+          cache: {},
+        }),
+        vi.fn()
+      )
+    ).rejects.toThrow("Invalid token");
   });
 
   it("should return an error for suspended users", async () => {
-    const state = {} as DefaultState;
     const admin = await buildAdmin();
     const user = await buildUser({
       suspendedAt: new Date(),
@@ -282,29 +346,24 @@ describe("Authentication middleware", () => {
     let error;
 
     try {
-      await authMiddleware(
-        {
-          // @ts-expect-error mock request
-          request: {
-            get: jest.fn(() => `Bearer ${user.getJwtToken()}`),
-          },
-          state,
-          cache: {},
+      const ctx = buildMockContext({
+        request: {
+          get: vi.fn(() => `Bearer ${user.getSessionToken()}`),
         },
-        jest.fn()
-      );
+        cache: {},
+      });
+      await authMiddleware(ctx, vi.fn());
     } catch (err) {
       error = err;
     }
 
-    expect(error.message).toEqual(
+    expect(errToString(error)).toEqual(
       "Your access has been suspended by a workspace admin"
     );
-    expect(error.errorData.adminEmail).toEqual(admin.email);
+    expect(error).toHaveProperty("errorData.adminEmail", admin.email);
   });
 
   it("should return an error for deleted team", async () => {
-    const state = {} as DefaultState;
     const team = await buildTeam();
     const user = await buildUser({ teamId: team.id });
     await team.destroy();
@@ -312,21 +371,61 @@ describe("Authentication middleware", () => {
     let error;
 
     try {
-      await authMiddleware(
-        {
-          // @ts-expect-error mock request
-          request: {
-            get: jest.fn(() => `Bearer ${user.getJwtToken()}`),
-          },
-          state,
-          cache: {},
+      const ctx = buildMockContext({
+        request: {
+          get: vi.fn(() => `Bearer ${user.getSessionToken()}`),
         },
-        jest.fn()
-      );
+        cache: {},
+      });
+      await authMiddleware(ctx, vi.fn());
     } catch (err) {
       error = err;
     }
 
-    expect(error.message).toEqual("Invalid token");
+    expect(errToString(error)).toEqual("Invalid token");
+  });
+  describe("with skip", () => {
+    it("should ignore credentials when skip returns true", async () => {
+      const user = await buildUser();
+      const apiKey = await buildApiKey({
+        userId: user.id,
+        scope: ["/api/documents.info"],
+      });
+      const next = vi.fn();
+      const authMiddleware = auth({
+        optional: true,
+        skip: (ctx) => !!ctx.query.sig,
+      });
+      const ctx = buildMockContext({
+        request: {
+          get: vi.fn(() => `Bearer ${apiKey.value}`),
+        },
+        query: { sig: "signature" },
+        originalUrl: "/api/files.get?sig=signature",
+        cache: {},
+      });
+      await authMiddleware(ctx, next);
+      expect(next).toHaveBeenCalled();
+      expect(ctx.auth).toEqual({});
+    });
+
+    it("should authenticate when skip returns false", async () => {
+      const user = await buildUser();
+      const next = vi.fn();
+      const authMiddleware = auth({
+        optional: true,
+        skip: (ctx) => !!ctx.query.sig,
+      });
+      const ctx = buildMockContext({
+        request: {
+          get: vi.fn(() => `Bearer ${user.getSessionToken()}`),
+        },
+        query: {},
+        cache: {},
+      });
+      await authMiddleware(ctx, next);
+      expect(next).toHaveBeenCalled();
+      expect(ctx.auth?.user.id).toEqual(user.id);
+    });
   });
 });

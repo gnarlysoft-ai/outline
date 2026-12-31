@@ -1,5 +1,4 @@
-import cloneDeep from "lodash/cloneDeep";
-import uniq from "lodash/uniq";
+import { cloneDeep, uniq } from "es-toolkit/compat";
 import type {
   Attributes,
   CreationAttributes,
@@ -18,15 +17,13 @@ import {
   Table,
 } from "sequelize-typescript";
 import { createContext } from "@server/context";
-import type { APIContext } from "@server/types";
+import type { HookContextFields } from "@server/context";
 import Comment from "./Comment";
 import User from "./User";
 import IdModel from "./base/IdModel";
-import Fix from "./decorators/Fix";
 import Length from "./validators/Length";
 
 @Table({ tableName: "reactions", modelName: "reaction" })
-@Fix
 class Reaction extends IdModel<
   InferAttributes<Reaction>,
   Partial<InferCreationAttributes<Reaction>>
@@ -57,14 +54,14 @@ class Reaction extends IdModel<
   @AfterCreate
   public static async addReactionToCommentCache(
     model: Reaction,
-    ctx: APIContext["context"] &
+    ctx: HookContextFields &
       FindOrCreateOptions<Attributes<Reaction>, CreationAttributes<Reaction>>
   ) {
     const { transaction } = ctx;
 
     const lock = transaction
       ? {
-          level: transaction.LOCK.UPDATE,
+          level: transaction.LOCK.NO_KEY_UPDATE,
           of: Comment,
         }
       : undefined;
@@ -89,7 +86,7 @@ class Reaction extends IdModel<
 
     comment.reactions = reactions;
 
-    // Pass only the fields needed in APIContext; otherwise sequelize props will be overwritten.
+    // Pass only the fields needed in Context; otherwise sequelize props will be overwritten.
     const context = createContext({
       user: ctx.auth.user,
       authType: ctx.auth.type,
@@ -109,13 +106,13 @@ class Reaction extends IdModel<
   @AfterDestroy
   public static async removeReactionFromCommentCache(
     model: Reaction,
-    ctx: APIContext["context"] & InstanceDestroyOptions
+    ctx: HookContextFields & InstanceDestroyOptions
   ) {
     const { transaction } = ctx;
 
     const lock = transaction
       ? {
-          level: transaction.LOCK.UPDATE,
+          level: transaction.LOCK.NO_KEY_UPDATE,
           of: Comment,
         }
       : undefined;
@@ -142,7 +139,7 @@ class Reaction extends IdModel<
 
     comment.reactions = reactions;
 
-    // Pass only the fields needed in APIContext; otherwise sequelize props will be overwritten.
+    // Pass only the fields needed in Context; otherwise sequelize props will be overwritten.
     const context = createContext({
       user: ctx.auth.user,
       authType: ctx.auth.type,

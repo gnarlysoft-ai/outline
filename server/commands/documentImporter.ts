@@ -1,13 +1,13 @@
 import mime from "mime-types";
-import truncate from "lodash/truncate";
+import { truncate } from "es-toolkit/compat";
 import type { ProsemirrorData } from "@shared/types";
 import { DocumentValidation } from "@shared/validations";
 import { serializer } from "@server/editor";
 import { traceFunction } from "@server/logging/tracing";
 import type { User } from "@server/models";
 import { ProsemirrorHelper } from "@server/models/helpers/ProsemirrorHelper";
-import type { APIContext } from "@server/types";
-import { DocumentConverter } from "@server/utils/DocumentConverter";
+import type { Context } from "@server/types";
+import { DocumentConverter } from "@server/converters/DocumentConverter";
 import { InvalidRequestError } from "../errors";
 
 type Props = {
@@ -15,7 +15,7 @@ type Props = {
   mimeType: string;
   fileName: string;
   content: Buffer | string;
-  ctx: APIContext;
+  ctx: Context;
 };
 
 type ImportResult = {
@@ -57,7 +57,15 @@ async function documentImporter({
     "docx",
     "md",
     "markdown",
+    "htm",
     "html",
+    "csv",
+    "tsv",
+    "mhtml",
+    "mht",
+    "eml",
+    "textpack",
+    "pdf",
     ...(mime.extensions[mimeType] ?? []),
   ];
   const fileTitle = fileName.replace(

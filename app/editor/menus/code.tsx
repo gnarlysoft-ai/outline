@@ -1,7 +1,6 @@
 import { CopyIcon, EditIcon, ExpandedIcon, TextWrapIcon } from "outline-icons";
 import type { Node as ProseMirrorNode } from "prosemirror-model";
 import { NodeSelection } from "prosemirror-state";
-import type { EditorState } from "prosemirror-state";
 import {
   pluginKey as mermaidPluginKey,
   type MermaidState,
@@ -12,19 +11,32 @@ import {
   getLabelForLanguage,
 } from "@shared/editor/lib/code";
 import { isMermaid } from "@shared/editor/lib/isCode";
-import type { MenuItem } from "@shared/editor/types";
-import type { Dictionary } from "~/hooks/useDictionary";
+import { t } from "i18next";
+import type {
+  MenuItem,
+  NodeWithPos,
+  SelectionContext,
+} from "@shared/editor/types";
 import { metaDisplay } from "@shared/utils/keyboard";
 
+/**
+ * Returns menu items for the code block selection toolbar.
+ *
+ * @param ctx - the current selection context.
+ * @param codeBlock - the code block to act on, defaults to the selected one.
+ * @returns an array of menu items.
+ */
 export default function codeMenuItems(
-  state: EditorState,
-  readOnly: boolean | undefined,
-  dictionary: Dictionary
+  ctx: SelectionContext,
+  codeBlock?: NodeWithPos
 ): MenuItem[] {
-  const node =
-    state.selection instanceof NodeSelection
-      ? state.selection.node
-      : state.selection.$from.node();
+  const { state, readOnly } = ctx;
+  const { selection } = state;
+  const { node, pos } =
+    codeBlock ??
+    (selection instanceof NodeSelection
+      ? { node: selection.node, pos: selection.from }
+      : { node: selection.$from.node(), pos: selection.$from.before() });
 
   const frequentLanguages = getFrequentCodeLanguages();
 
@@ -35,7 +47,8 @@ export default function codeMenuItems(
 
   const remainingLangMenuItems = Object.entries(codeLanguages)
     .filter(
-      ([value]) =>
+      ([value, item]) =>
+        !item.alias &&
         !frequentLanguages.includes(value as keyof typeof codeLanguages)
     )
     .map(([value, item]) => langToMenuItem({ node, value, label: item.label }));
@@ -59,7 +72,8 @@ export default function codeMenuItems(
       label: readOnly
         ? getLabelForLanguage(node.attrs.language ?? "none")
         : undefined,
-      tooltip: dictionary.copy,
+      tooltip: t("Copy"),
+      attrs: { pos },
     },
     {
       name: "separator",
@@ -67,7 +81,7 @@ export default function codeMenuItems(
     {
       name: "edit_mermaid",
       icon: <EditIcon />,
-      tooltip: dictionary.editDiagram,
+      tooltip: t("Edit diagram"),
       shortcut: `${metaDisplay} Enter`,
       visible: isMermaid(node) && !isEditingMermaid && !readOnly,
     },
@@ -77,7 +91,7 @@ export default function codeMenuItems(
     {
       name: "toggleCodeBlockWrap",
       icon: <TextWrapIcon />,
-      tooltip: dictionary.wrapText,
+      tooltip: t("Wrap text"),
       active: () => node.attrs.wrap,
       visible: !readOnly && (!isMermaid(node) || isEditingMermaid),
     },
@@ -105,7 +119,7 @@ const langToMenuItem = ({
 }): MenuItem => ({
   name: "code_block",
   label,
-  active: () => node.attrs.language === value,
+  active: () => (node.attrs.language ?? "none") === value,
   attrs: {
     language: value,
   },

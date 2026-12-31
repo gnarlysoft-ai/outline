@@ -1,22 +1,33 @@
-import { addDays, differenceInDays } from "date-fns";
+import { addDays, differenceInDays, differenceInSeconds } from "date-fns";
 import i18n, { t } from "i18next";
-import capitalize from "lodash/capitalize";
-import floor from "lodash/floor";
-import { action, autorun, comparer, computed, observable, set } from "mobx";
+import { uniq } from "es-toolkit";
+import { capitalize, floor } from "es-toolkit/compat";
+import {
+  action,
+  autorun,
+  comparer,
+  computed,
+  observable,
+  override,
+  set,
+} from "mobx";
 import type {
   JSONObject,
   NavigationNode,
   ProsemirrorData,
 } from "@shared/types";
 import {
+  type DocumentPreference,
+  type DocumentPreferences,
   type ExportContentType,
   FileOperationFormat,
   NavigationNodeType,
   NotificationEventType,
 } from "@shared/types";
+import { DocumentPreferenceDefaults } from "@shared/constants";
+import { ProsemirrorDataHelper } from "@shared/utils/ProsemirrorDataHelper";
 import Storage from "@shared/utils/Storage";
 import { isRTL } from "@shared/utils/rtl";
-import slugify from "@shared/utils/slugify";
 import type DocumentsStore from "~/stores/DocumentsStore";
 import User from "~/models/User";
 import type { Properties } from "~/types";
@@ -31,15 +42,15 @@ import type { Searchable } from "./interfaces/Searchable";
 
 type SaveOptions = JSONObject & {
   publish?: boolean;
-  done?: boolean;
   autosave?: boolean;
 };
 
 export default class Document extends ArchivableModel implements Searchable {
   static modelName = "Document";
 
-  constructor(fields: Record<string, any>, store: DocumentsStore) {
+  constructor(fields: Record<string, unknown>, store: DocumentsStore) {
     super(fields, store);
+    this.initialize(fields);
 
     this.embedsDisabled = Storage.get(`embedsDisabled-${this.id}`) ?? false;
 
@@ -51,14 +62,14 @@ export default class Document extends ArchivableModel implements Searchable {
     });
   }
 
-  @observable
+  // Declared on Model; redeclared here only to give it a default.
   isSaving = false;
 
   @observable
-  embedsDisabled: boolean;
+  embedsDisabled = false;
 
   @observable
-  lastViewedAt: string | undefined;
+  lastViewedAt: string | undefined = undefined;
 
   store: DocumentsStore;
 
@@ -80,6 +91,10 @@ export default class Document extends ArchivableModel implements Searchable {
     createdByName?: string;
     /** The name of the file this document was imported from. */
     fileName?: string;
+    /** The id of the document this document was duplicated from. */
+    originalDocumentId?: string;
+    /** A link to the document in the external source. */
+    externalUrl?: string;
   };
 
   @computed
@@ -117,8 +132,7 @@ export default class Document extends ArchivableModel implements Searchable {
    */
   @Field
   @observable
-  collectionId?: string | null;
-
+  collectionId?: string | null = undefined;
   /**
    * The collection that this document belongs to.
    */
@@ -126,11 +140,21 @@ export default class Document extends ArchivableModel implements Searchable {
   collection?: Collection;
 
   /**
+   * The owner of the personal collection that this document is in, if any.
+   */
+  @observable
+  ownerId?: string | null;
+
+  /**
    * The title of the document.
    */
   @Field
   @observable
   title: string;
+
+  /** The reason this document is archived or deleted. */
+  @observable
+  deprecatedReason: string | null = null;
 
   /** The likely language of the document, in ISO 639-1 format.  */
   language: string | undefined;
@@ -140,21 +164,26 @@ export default class Document extends ArchivableModel implements Searchable {
    */
   @Field
   @observable
-  icon?: string | null;
-
+  icon?: string | null = undefined;
   /**
    * The color to use for the document icon.
    */
   @Field
   @observable
-  color?: string | null;
-
+  color?: string | null = undefined;
   /**
    * Whether the document layout is displayed full page width.
    */
   @Field
   @observable
   fullWidth: boolean;
+
+  /**
+   * Display preferences for the document.
+   */
+  @Field
+  @observable
+  preferences: DocumentPreferences | null;
 
   /**
    * Whether team members can see who has viewed this document.
@@ -167,42 +196,54 @@ export default class Document extends ArchivableModel implements Searchable {
    */
   @Field
   @observable
-  templateId: string | undefined;
+  templateId: string | undefined = undefined;
 
   /**
    * The id of the parent document that this is a child of, if any.
    */
   @Field
   @observable
-  parentDocumentId: string | undefined;
-
+  parentDocumentId?: string = undefined;
   /**
    * Parent document that this is a child of, if any.
    */
   @Relation(() => Document, { onArchive: "cascade", onDelete: "cascade" })
   parentDocument?: Document;
 
+  /**
+   * The ids of users that have edited this document.
+   */
   @observable
-  collaboratorIds: string[];
+  collaboratorIds: string[] | undefined = undefined;
+
+  /**
+   * The ids of users that are responsible for this document.
+   */
+  @observable
+  ownerIds: string[] = [];
 
   @Relation(() => User)
   createdBy: User | undefined;
 
   @Relation(() => User)
-  @observable
   updatedBy: User | undefined;
 
+  /**
+   * The user that deleted this document, only set while the document is in the
+   * trash.
+   */
+  @Relation(() => User)
+  deletedBy: User | undefined;
+
   @observable
-  publishedAt: string | undefined;
+  publishedAt: string | undefined = undefined;
 
   @observable
   popularityScore: number;
 
-  /**
-   * @deprecated Use path instead
-   */
+  /** The path to the document. The server makes the slug from the title. */
   @observable
-  url: string;
+  path: string;
 
   @observable
   urlId: string;
@@ -216,6 +257,10 @@ export default class Document extends ArchivableModel implements Searchable {
   @observable
   revision: number;
 
+  /** The generation of the collaborative state, it selects the collaboration room. */
+  @observable
+  stateGeneration: number;
+
   /**
    * Whether this document is contained in a collection that has been deleted.
    */
@@ -227,8 +272,7 @@ export default class Document extends ArchivableModel implements Searchable {
    * Only populated when viewing through a share link.
    */
   @observable
-  backlinkIds?: string[];
-
+  backlinkIds?: string[] = undefined;
   /**
    * Returns the notifications associated with this document.
    */
@@ -272,18 +316,6 @@ export default class Document extends ArchivableModel implements Searchable {
   }
 
   @computed
-  get path(): string {
-    const prefix = "/doc";
-
-    if (!this.title) {
-      return `${prefix}/untitled-${this.urlId}`;
-    }
-
-    const slugifiedTitle = slugify(this.title);
-    return `${prefix}/${slugifiedTitle}-${this.urlId}`;
-  }
-
-  @computed
   get noun(): string {
     return t("document");
   }
@@ -310,9 +342,18 @@ export default class Document extends ArchivableModel implements Searchable {
 
   @computed
   get collaborators(): User[] {
-    return this.collaboratorIds
+    return (this.collaboratorIds ?? [])
       .map((id) => this.store.rootStore.users.get(id))
       .filter(Boolean) as User[];
+  }
+
+  /**
+   * The ids of users that are responsible for this document, the owners of its
+   * collection first and then its own owners.
+   */
+  @computed
+  get allOwnerIds(): string[] {
+    return uniq([...(this.collection?.ownerIds ?? []), ...this.ownerIds]);
   }
 
   /**
@@ -340,7 +381,7 @@ export default class Document extends ArchivableModel implements Searchable {
     return !!(
       auth.team?.sharing !== false &&
       this.collection?.sharing !== false &&
-      (share?.published || (sharedParent?.published && !this.isDraft))
+      (share?.isActive || (sharedParent && !this.isDraft))
     );
   }
 
@@ -379,7 +420,7 @@ export default class Document extends ArchivableModel implements Searchable {
     return !!this.archivedAt;
   }
 
-  @computed
+  @override
   get isDeleted(): boolean {
     return !!this.deletedAt;
   }
@@ -389,7 +430,15 @@ export default class Document extends ArchivableModel implements Searchable {
     return !this.publishedAt;
   }
 
+  /**
+   * Whether the document has no content. Returns false if the content is not
+   * loaded.
+   */
   @computed
+  get isEmpty(): boolean {
+    return !!this.data && ProsemirrorDataHelper.isEmpty(this.data);
+  }
+
   get hasEmptyTitle(): boolean {
     return this.title === "";
   }
@@ -406,6 +455,16 @@ export default class Document extends ArchivableModel implements Searchable {
   @computed
   get isPersistedOnce(): boolean {
     return this.createdAt === this.updatedAt;
+  }
+
+  /**
+   * Whether the document was created moments ago, and so cannot yet have views, comments, shares,
+   * or backlinks of its own.
+   *
+   * @returns true if the document was created within the last ten seconds.
+   */
+  get isJustCreated(): boolean {
+    return differenceInSeconds(new Date(), new Date(this.createdAt)) < 10;
   }
 
   @computed
@@ -449,7 +508,7 @@ export default class Document extends ArchivableModel implements Searchable {
     return path.map((item) => item.asNavigationNode);
   }
 
-  get titleWithDefault(): string {
+  get displayTitle(): string {
     return this.title || i18n.t("Untitled");
   }
 
@@ -460,14 +519,42 @@ export default class Document extends ArchivableModel implements Searchable {
     }
   }
 
-  @action
-  share = async () =>
-    this.store.rootStore.shares.create({
-      type: "document",
-      documentId: this.id,
-    });
+  /**
+   * Get the value for a specific display preference key, or the default if
+   * none is set.
+   *
+   * @param key The DocumentPreference key to retrieve
+   * @returns The value
+   */
+  getPreference<K extends DocumentPreference>(key: K): DocumentPreferences[K] {
+    return this.preferences?.[key] ?? DocumentPreferenceDefaults[key];
+  }
 
-  archive = () => this.store.archive(this);
+  /**
+   * Set the value for a specific display preference key and save it to the
+   * server. The value is applied at once and reverted if the request fails.
+   *
+   * @param key The DocumentPreference key to set.
+   * @param value The value to set.
+   * @returns a promise that resolves when the preference is saved.
+   */
+  savePreference<K extends DocumentPreference>(
+    key: K,
+    value: NonNullable<DocumentPreferences[K]>
+  ) {
+    return this.save({
+      preferences: { ...this.preferences, [key]: value },
+    });
+  }
+
+  /**
+   * Archives the document with an optional reason.
+   *
+   * @param options the archive options.
+   * @returns a promise that resolves when the document is archived.
+   */
+  archive = (options?: { reason?: string }) =>
+    this.store.archive(this, options);
 
   restore = (options?: { revisionId?: string; collectionId?: string }) =>
     this.store.restore(this, options);
@@ -522,7 +609,7 @@ export default class Document extends ArchivableModel implements Searchable {
   subscribe = () => this.store.subscribe(this);
 
   /**
-   * Unsubscribes the current user to this document.
+   * Unsubscribes the current user from this document.
    *
    * @returns A promise that resolves when the subscription is destroyed.
    */
@@ -544,6 +631,7 @@ export default class Document extends ArchivableModel implements Searchable {
           notification.documentId === this.id &&
           [
             NotificationEventType.AddUserToDocument,
+            NotificationEventType.AddOwnerToDocument,
             NotificationEventType.UpdateDocument,
             NotificationEventType.PublishDocument,
           ].includes(notification.event)
@@ -564,11 +652,13 @@ export default class Document extends ArchivableModel implements Searchable {
 
   @action
   save = async (
-    fields?: Properties<typeof this>,
+    fields?: Properties<Document>,
     options?: SaveOptions
   ): Promise<Document> => {
     const params = fields ?? this.toAPI();
     this.isSaving = true;
+
+    const settle = this.applyOptimistic(fields ?? {});
 
     try {
       const model = await this.store.save(
@@ -577,11 +667,15 @@ export default class Document extends ArchivableModel implements Searchable {
       );
 
       // if saving is successful set the new values on the model itself
-      set(this, { ...params, ...model });
+      set(this, Object.assign({}, params, model));
 
       this.persistedAttributes = this.toAPI();
+      settle(true);
 
       return model;
+    } catch (err) {
+      settle(false);
+      throw err;
     } finally {
       this.isSaving = false;
     }
@@ -596,6 +690,7 @@ export default class Document extends ArchivableModel implements Searchable {
     title?: string;
     publish?: boolean;
     recursive?: boolean;
+    comments?: boolean;
     collectionId?: string | null;
     parentDocumentId?: string;
   }) => this.store.duplicate(this, options);
@@ -648,7 +743,7 @@ export default class Document extends ArchivableModel implements Searchable {
       color: this.color ?? undefined,
       icon: this.icon ?? undefined,
       children: this.childDocuments.map((doc) => doc.asNavigationNode),
-      url: this.url,
+      url: this.path,
       isDraft: this.isDraft,
     };
   }
@@ -675,18 +770,29 @@ export default class Document extends ArchivableModel implements Searchable {
     );
   }
 
-  download = ({
+  /**
+   * Download the document in the given format.
+   *
+   * Nested documents are included by default when the document has children, in
+   * which case the file is prepared in the background and the user is notified
+   * with a toast once it is ready.
+   *
+   * @param options.contentType The format to export the document in.
+   * @param options.includeChildDocuments Whether to include nested documents.
+   * @returns the API response.
+   */
+  download = async ({
     contentType,
-    includeChildDocuments,
+    includeChildDocuments = this.children.length > 0,
   }: {
     contentType: ExportContentType;
     includeChildDocuments?: boolean;
-  }) =>
-    client.post(
+  }) => {
+    const response = await client.post(
       `/documents.export`,
       {
         id: this.id,
-        includeChildDocuments: includeChildDocuments ?? false,
+        includeChildDocuments,
       },
       {
         ...(includeChildDocuments ? {} : { download: true }),
@@ -695,4 +801,12 @@ export default class Document extends ArchivableModel implements Searchable {
         },
       }
     );
+
+    const fileOperation = response?.data?.fileOperation;
+    if (fileOperation) {
+      this.store.rootStore.ui.showExportToast(fileOperation.id);
+    }
+
+    return response;
+  };
 }

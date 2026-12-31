@@ -1,3 +1,4 @@
+import { toError } from "@shared/utils/error";
 import env from "@server/env";
 import Logger from "@server/logging/Logger";
 import { setResource, addTags } from "@server/logging/tracer";
@@ -26,8 +27,18 @@ export default async function init() {
         spanName: "process",
         isRoot: true,
       })(async function (job) {
-        const event = job.data as Event;
+        const event = job.data as Event | undefined;
         let err;
+
+        // Bull can hand us an orphaned job whose hash was already deleted by
+        // removeOnComplete/removeOnFail (data deserializes to `{}`). Discard it
+        // rather than crashing.
+        if (!event?.name) {
+          Logger.warn("Discarding malformed job in globalEventQueue", {
+            data: job.data,
+          });
+          return;
+        }
 
         setResource(`Event.${event.name}`);
 
@@ -40,34 +51,43 @@ export default async function init() {
         // event (applicableEvents), and if so add a new queued job specifically
         // for that processor.
         for (const name in processors) {
-          const ProcessorClass = processors[name];
-
-          if (!ProcessorClass) {
+          if (!processors[name]) {
             throw new Error(
               `Received event "${event.name}" for processor (${name}) that isn't registered. Check the file name matches the class name.`
             );
           }
-
-          try {
-            if (name === "WebsocketsProcessor") {
-              // websockets are a special case on their own queue because they must
-              // only be consumed by the websockets service rather than workers.
-              await websocketQueue().add(job.data);
-            } else if (
-              ProcessorClass.applicableEvents.includes(event.name) ||
-              ProcessorClass.applicableEvents.includes("*")
-            ) {
-              await processorEventQueue().add({ event, name });
-            }
-          } catch (error) {
-            Logger.error(
-              `Error adding ${event.name} to ${name} queue`,
-              error,
-              event
-            );
-            err = error;
-          }
         }
+
+        await Promise.all(
+          Object.entries(processors).map(async ([name, ProcessorClass]) => {
+            try {
+              if (name === "WebsocketsProcessor") {
+                // websockets are a special case on their own queue because they must
+                // only be consumed by the websockets service rather than workers.
+                await websocketQueue().add(job.data);
+              } else if (
+                ProcessorClass.applicableEvents.includes(event.name) ||
+                ProcessorClass.applicableEvents.includes("*")
+              ) {
+                // A processor may optionally opt out of an event before a job is
+                // created, avoiding the cost of an empty job.
+                if (
+                  !ProcessorClass.shouldQueue ||
+                  (await ProcessorClass.shouldQueue(event))
+                ) {
+                  await processorEventQueue().add({ event, name });
+                }
+              }
+            } catch (error) {
+              Logger.error(
+                `Error adding ${event.name} to ${name} queue`,
+                toError(error),
+                event
+              );
+              err = error;
+            }
+          })
+        );
 
         if (err) {
           throw err;
@@ -88,7 +108,18 @@ export default async function init() {
         spanName: "process",
         isRoot: true,
       })(async function (job) {
-        const { event, name } = job.data;
+        const { event, name } = job.data ?? {};
+
+        // Bull can hand us an orphaned job whose hash was already deleted by
+        // removeOnComplete/removeOnFail (data deserializes to `{}`). Discard it
+        // rather than crashing.
+        if (!event || !name) {
+          Logger.warn("Discarding malformed job in processorEventQueue", {
+            data: job.data,
+          });
+          return;
+        }
+
         const ProcessorClass = processors[name];
 
         setResource(`Processor.${name}`);
@@ -100,7 +131,6 @@ export default async function init() {
           );
         }
 
-        // @ts-expect-error We will not instantiate an abstract class
         const processor = new ProcessorClass();
 
         if (processor.perform) {
@@ -118,7 +148,7 @@ export default async function init() {
 
             Logger.error(
               `Error processing ${event.name} in ${name}`,
-              err,
+              toError(err),
               event
             );
             throw err;
@@ -153,7 +183,6 @@ export default async function init() {
 
         Logger.info("worker", `${name} running`, props);
 
-        // @ts-expect-error We will not instantiate an abstract class
         const task = new TaskClass();
 
         try {
@@ -164,7 +193,7 @@ export default async function init() {
             await task.onFailed(props).catch(); // suppress exception from 'onFailed'.
           }
 
-          Logger.error(`Error processing task in ${name}`, err, props);
+          Logger.error(`Error processing task in ${name}`, toError(err), props);
           throw err;
         }
       })

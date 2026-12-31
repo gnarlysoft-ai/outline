@@ -3,6 +3,7 @@ import backend from "i18next-http-backend";
 import { initReactI18next } from "react-i18next";
 import { languages } from "@shared/i18n";
 import { unicodeCLDRtoBCP47, unicodeBCP47toCLDR } from "@shared/utils/date";
+import { isRTLLanguage } from "@shared/utils/rtl";
 import { cdnPath } from "@shared/utils/urls";
 import Logger from "./Logger";
 
@@ -16,6 +17,12 @@ import Logger from "./Logger";
  */
 export function initI18n(defaultLanguage = "en_US") {
   const lng = unicodeCLDRtoBCP47(defaultLanguage);
+
+  if (typeof document !== "undefined") {
+    document.documentElement.dir = isRTLLanguage(defaultLanguage)
+      ? "rtl"
+      : "ltr";
+  }
 
   void i18n
     .use(backend)
@@ -35,7 +42,10 @@ export function initI18n(defaultLanguage = "en_US") {
         useSuspense: false,
       },
       lng,
-      fallbackLng: lng,
+
+      // Keys are the English strings, and the server omits entries that match
+      // their key, so a missing entry must show the key.
+      fallbackLng: false,
       supportedLngs: languages.map(unicodeCLDRtoBCP47),
       keySeparator: false,
       returnNull: false,

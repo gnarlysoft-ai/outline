@@ -1,9 +1,19 @@
-/* oxlint-disable @typescript-eslint/ban-ts-comment */
 // @ts-nocheck
 // https://raw.githubusercontent.com/ProseMirror/prosemirror-markdown/master/src/to_markdown.js
 // forked for table support
 
-type Options = { tightLists?: boolean; softBreak?: boolean };
+/** Options that control how a ProseMirror document is serialized to Markdown. */
+type Options = {
+  /** Whether list items are rendered without blank lines between them. */
+  tightLists?: boolean;
+  /**
+   * Whether to emit portable, standard CommonMark intended to leave Outline,
+   * such as when copying to the clipboard or exporting. When false the
+   * serializer uses Outline's internal escaped representation, which round-trips
+   * losslessly through its own parser but is not standard Markdown.
+   */
+  commonMark?: boolean;
+};
 
 // ::- A specification for serializing a ProseMirror document as
 // Markdown/CommonMark text.
@@ -57,24 +67,85 @@ export class MarkdownSerializer {
     state.renderContent(content);
     return state.out;
   }
+
+  // Serialize the content and return both the markdown string and a
+  // block-level position map that records the ProseMirror position range
+  // and markdown character range for each top-level child node.
+  serializeWithPositions(
+    content,
+    options?: Options
+  ): { markdown: string; blockMap: BlockMapEntry[] } {
+    const state = new MarkdownSerializerState(this.nodes, this.marks, options);
+    state.blockMap = [];
+    state.renderContent(content);
+    return { markdown: state.out, blockMap: state.blockMap };
+  }
+}
+
+// Matches strings that contain a character escaped anywhere in a line.
+const escapeCharsTest = /[`*\\~]/;
+
+// Matches strings that begin with syntax only special at the start of a line.
+const startOfLineTest = /^(?:[:#\-*+]|\d+\.(?=\s|$)|[a-z]\.(?=\s))/i;
+
+// Tracks whether we have already warned about direct assignment to `out`,
+// so a hot loop cannot flood the console.
+let warnedDirectOutAssignment = false;
+
+export interface BlockMapEntry {
+  /** Start position in the ProseMirror document (offset within parent content). */
+  pmFrom: number;
+  /** End position in the ProseMirror document. */
+  pmTo: number;
+  /** Start character offset in the serialized markdown string. */
+  mdFrom: number;
+  /** End character offset in the serialized markdown string. */
+  mdTo: number;
 }
 
 // ::- This is an object used to track state and expose
 // methods related to markdown serialization. Instances are passed to
-// node and mark serialization methods (see `toMarkdown`).
+// node and mark serialization methods (see `toMarkdown`). Block nodes must
+// write a leading blank line separately from their opener, so that list
+// indentation and blockquote prefixes apply to the opener.
 export class MarkdownSerializerState {
   inTable = false;
   inList = false;
   inTightList = false;
+  inAutolink = false;
   closed = false;
   delim = "";
-  out = "";
+  _out = "";
+  lastChar = "";
   options: Options;
+  blockMap = null;
+  markSpecs = new Map();
+
+  // The serialized output so far. Use `append` to add to it — direct
+  // assignment still works but reads the last character back out of the
+  // string, which forces V8 to flatten the internal rope and is slow when
+  // done repeatedly on large documents.
+  get out() {
+    return this._out;
+  }
+
+  set out(value) {
+    if (!warnedDirectOutAssignment) {
+      warnedDirectOutAssignment = true;
+      // oxlint-disable-next-line no-console
+      console.warn(
+        "MarkdownSerializerState: assigning `out` directly is slow on large documents, use append() instead."
+      );
+    }
+    this._out = value;
+    this.lastChar = value === "" ? "" : value.charAt(value.length - 1);
+  }
 
   constructor(nodes, marks, options) {
     this.nodes = nodes;
     this.marks = marks;
-    this.delim = this.out = "";
+    this.delim = this._out = "";
+    this.lastChar = "";
     this.closed = false;
     this.inTightList = false;
     this.inTable = false;
@@ -90,10 +161,21 @@ export class MarkdownSerializerState {
     }
   }
 
+  // :: (string)
+  // Append a string to the output, tracking `lastChar` without reading
+  // characters back out of `out` — that would force V8 to flatten the
+  // internal rope, which is quadratic on large documents.
+  append(content) {
+    if (content) {
+      this._out += content;
+      this.lastChar = content.charAt(content.length - 1);
+    }
+  }
+
   flushClose(size) {
     if (this.closed) {
       if (!this.atBlank()) {
-        this.out += "\n";
+        this.append("\n");
       }
       if (size === null || size === undefined) {
         size = 2;
@@ -105,7 +187,7 @@ export class MarkdownSerializerState {
           delimMin = delimMin.slice(0, delimMin.length - trim[0].length);
         }
         for (let i = 1; i < size; i++) {
-          this.out += delimMin + "\n";
+          this.append(delimMin + "\n");
         }
       }
       this.closed = false;
@@ -127,14 +209,14 @@ export class MarkdownSerializerState {
   }
 
   atBlank() {
-    return /(^|\n)$/.test(this.out);
+    return this.lastChar === "" || this.lastChar === "\n";
   }
 
   // :: ()
   // Ensure the current content ends with a newline.
   ensureNewLine() {
     if (!this.atBlank()) {
-      this.out += "\n";
+      this.append("\n");
     }
   }
 
@@ -145,10 +227,10 @@ export class MarkdownSerializerState {
   write(content) {
     this.flushClose();
     if (this.delim && this.atBlank()) {
-      this.out += this.delim;
+      this.append(this.delim);
     }
     if (content) {
-      this.out += content;
+      this.append(content);
     }
   }
 
@@ -162,15 +244,35 @@ export class MarkdownSerializerState {
   // Add the given text to the document. When escape is not `false`,
   // it will be escaped.
   text(text, escape) {
+    if (text.indexOf("\n") === -1) {
+      this.textLine(text, escape);
+      return;
+    }
     const lines = text.split("\n");
     for (let i = 0; i < lines.length; i++) {
-      const startOfLine = this.atBlank() || this.closed;
+      // A <br> in a table cell becomes a new line when the cell is parsed.
+      const startOfLine =
+        this.atBlank() ||
+        this.closed ||
+        (this.inTable && this.out.endsWith("<br>"));
       this.write();
-      this.out += escape !== false ? this.esc(lines[i], startOfLine) : lines[i];
+      this.append(
+        escape !== false ? this.esc(lines[i], startOfLine) : lines[i]
+      );
       if (i !== lines.length - 1) {
-        this.out += "\n";
+        this.append("\n");
       }
     }
+  }
+
+  // Add a single line of text, see `text`.
+  textLine(line, escape) {
+    const startOfLine =
+      this.atBlank() ||
+      this.closed ||
+      (this.inTable && this.out.endsWith("<br>"));
+    this.write();
+    this.append(escape !== false ? this.esc(line, startOfLine) : line);
   }
 
   // :: (Node)
@@ -185,7 +287,26 @@ export class MarkdownSerializerState {
   // :: (Node)
   // Render the contents of `parent` as block nodes.
   renderContent(parent) {
-    parent.forEach((node, _, i) => this.render(node, parent, i));
+    parent.forEach((node, offset, i) => {
+      const trackingMap = this.blockMap;
+      const mdFrom = trackingMap ? this.out.length : 0;
+      // Suppress tracking during render so that nested renderContent calls
+      // (e.g. inside list items, blockquotes) don't push entries with
+      // parent-relative positions into the top-level map.
+      if (trackingMap) {
+        this.blockMap = null;
+      }
+      this.render(node, parent, i);
+      if (trackingMap) {
+        this.blockMap = trackingMap;
+        trackingMap.push({
+          pmFrom: offset,
+          pmTo: offset + node.nodeSize,
+          mdFrom,
+          mdTo: this.out.length,
+        });
+      }
+    });
   }
 
   // :: (Node)
@@ -194,7 +315,20 @@ export class MarkdownSerializerState {
     const active = [];
     let trailing = "";
     const progress = (node, _, index) => {
-      let marks = node ? node.marks : [];
+      // Fast path for unmarked content between unmarked content.
+      if (node && !node.marks.length && !active.length && !trailing) {
+        this.render(node, parent, index);
+        return;
+      }
+
+      // Marks without Markdown syntax, such as text color, are dropped so they
+      // do not change how the marks around them are written.
+      let marks = node
+        ? node.marks.filter((m) => {
+            const spec = this.markSpec(m.type.name);
+            return spec.open !== "" || spec.close !== "";
+          })
+        : [];
 
       // Remove marks from `hard_break` that are the last node inside
       // that mark to prevent parser edge cases with new lines just
@@ -221,12 +355,14 @@ export class MarkdownSerializerState {
         node &&
         node.isText &&
         marks.some((mark) => {
-          const info = this.marks[mark.type.name]();
+          const info = this.markSpec(mark.type.name);
           return info && info.expelEnclosingWhitespace;
         })
       ) {
-        // oxlint-disable-next-line @typescript-eslint/no-unused-vars, no-unused-vars
-        const [, lead, inner, trail] = /^(\s*)(.*?)(\s*)$/m.exec(node.text);
+        const afterLead = node.text.trimStart();
+        const lead = node.text.slice(0, node.text.length - afterLead.length);
+        const inner = afterLead.trimEnd();
+        const trail = afterLead.slice(inner.length);
         leading += lead;
         trailing = trail;
         if (lead || trail) {
@@ -238,7 +374,7 @@ export class MarkdownSerializerState {
       }
 
       const inner = marks.length && marks[marks.length - 1],
-        noEsc = inner && this.marks[inner.type.name]().escape === false;
+        noEsc = inner && this.markSpec(inner.type.name).escape === false;
       const len = marks.length - (noEsc ? 1 : 0);
 
       // Try to reorder 'mixable' marks, such as em and strong, which
@@ -247,12 +383,12 @@ export class MarkdownSerializerState {
       // active.
       outer: for (let i = 0; i < len; i++) {
         const mark = marks[i];
-        if (!this.marks[mark.type.name]().mixable) {
+        if (!this.markSpec(mark.type.name).mixable) {
           break;
         }
         for (let j = 0; j < active.length; j++) {
           const other = active[j];
-          if (!this.marks[other.type.name]().mixable) {
+          if (!this.markSpec(other.type.name).mixable) {
             break;
           }
           if (mark.eq(other)) {
@@ -334,9 +470,9 @@ export class MarkdownSerializerState {
     if (this.inTable) {
       node.forEach((child, _, i) => {
         if (i > 0) {
-          this.out += " <br> ";
+          this.append(" <br> ");
         }
-        this.out += firstDelim(i).trim() + " ";
+        this.append(firstDelim(i).trim() + " ");
         this.render(child, node, i);
       });
       return;
@@ -369,6 +505,11 @@ export class MarkdownSerializerState {
   }
 
   renderTable(node) {
+    // A table with no rows is not valid Markdown and has nothing to serialize.
+    if (node.childCount === 0) {
+      return;
+    }
+
     this.flushClose(1);
 
     const prevTable = this.inTable;
@@ -383,51 +524,69 @@ export class MarkdownSerializerState {
     });
 
     // Ensure there is an empty newline above all tables
-    this.out += "\n";
+    this.write();
+    this.append("\n");
 
-    // Render rows
     node.forEach((row, _, i) => {
+      this.write();
       row.forEach((cell, _, j) => {
-        this.out += j === 0 ? "| " : " | ";
+        this.append(j === 0 ? "| " : " | ");
 
-        const startPos = this.out.length;
+        // A table row is a single line of Markdown, so render the cell into an
+        // isolated buffer and flatten any newlines its block content (notices,
+        // code fences, blockquotes, …) produced into <br>.
+        const cellState = new MarkdownSerializerState(
+          this.nodes,
+          this.marks,
+          this.options
+        );
+        cellState.inTable = true;
+        cellState.markSpecs = this.markSpecs;
+        cellState.inList = this.inList;
+        cellState.inTightList = this.inTightList;
 
-        cell.forEach((cellNode) => {
-          if (
-            !(
-              cellNode.textContent === "" &&
-              cellNode.content.size === 0 &&
-              cellNode.type.name === "paragraph"
-            )
-          ) {
-            this.closed = false;
-            this.render(cellNode, row, j);
+        cell.forEach((cellNode, _, index) => {
+          if (index > 0) {
+            cellState.append("\n");
+          }
+
+          if (!(
+            cellNode.content.size === 0 && cellNode.type.name === "paragraph"
+          )) {
+            cellState.closed = false;
+            cellState.render(cellNode, row, j);
           }
         });
 
+        const content =
+          cellState.out.indexOf("\n") === -1
+            ? cellState.out
+            : cellState.out.replace(/^\n+|\n+$/g, "").replace(/\n/g, "<br>");
+        this.append(content);
+
         // Pad to column width
-        const contentLength = this.out.length - startPos;
-        const padding = Math.max(0, columnWidths[j] - contentLength);
-        this.out += " ".repeat(padding);
+        const padding = Math.max(0, columnWidths[j] - content.length);
+        this.append(" ".repeat(padding));
       });
 
-      this.out += " |\n";
+      this.append(" |\n");
 
       // Header separator after first row
       if (i === 0) {
+        this.write();
         headerRow.forEach((cell, _, j) => {
           const width = columnWidths[j];
           if (cell.attrs.alignment === "center") {
-            this.out += "|:" + "-".repeat(width) + ":";
+            this.append("|:" + "-".repeat(width) + ":");
           } else if (cell.attrs.alignment === "left") {
-            this.out += "|:" + "-".repeat(width + 1);
+            this.append("|:" + "-".repeat(width + 1));
           } else if (cell.attrs.alignment === "right") {
-            this.out += "|" + "-".repeat(width + 1) + ":";
+            this.append("|" + "-".repeat(width + 1) + ":");
           } else {
-            this.out += "|" + "-".repeat(width + 2);
+            this.append("|" + "-".repeat(width + 2));
           }
         });
-        this.out += "|\n";
+        this.append("|\n");
       }
     });
 
@@ -439,12 +598,31 @@ export class MarkdownSerializerState {
   // content. If `startOfLine` is true, also escape characters that
   // has special meaning only at the start of the line.
   esc(str = "", startOfLine) {
-    str = str.replace(/[`*\\~[\]]/g, "\\$&");
-    if (startOfLine) {
-      str = str.replace(/^[:#\-*+]/, "\\$&").replace(/^(\d+)\./, "$1\\.");
+    if (escapeCharsTest.test(str)) {
+      str = str.replace(/[`*\\~]/g, "\\$&");
+    }
+    // Only escape an opening square bracket when the same line later contains a
+    // `](`, meaning it could otherwise be parsed as an inline link or image
+    if (str.indexOf("](") !== -1) {
+      str = str
+        .split("\n")
+        .map((line) => {
+          const last = line.lastIndexOf("](");
+          if (last === -1) {
+            return line;
+          }
+          return line.slice(0, last).replace(/\[/g, "\\$&") + line.slice(last);
+        })
+        .join("\n");
+    }
+    if (startOfLine && startOfLineTest.test(str)) {
+      str = str
+        .replace(/^[:#\-*+]/, "\\$&")
+        .replace(/^(\d+)\.(?=\s|$)/, "$1\\.")
+        .replace(/^([a-z])\.(?=\s)/i, "$1\\.");
     }
 
-    if (this.inTable) {
+    if (this.inTable && str.indexOf("|") !== -1) {
       str = str.replace(/\|/gi, "\\$&");
     }
 
@@ -467,22 +645,22 @@ export class MarkdownSerializerState {
     return out;
   }
 
+  // Get the serializer spec for a mark type. Specs are static, so each is
+  // built once per serialization rather than on every lookup.
+  markSpec(name) {
+    let spec = this.markSpecs.get(name);
+    if (!spec) {
+      spec = this.marks[name]();
+      this.markSpecs.set(name, spec);
+    }
+    return spec;
+  }
+
   // : (Mark, bool, string?) → string
   // Get the markdown string for a given opening or closing mark.
   markString(mark, open, parent, index) {
-    const info = this.marks[mark.type.name]();
+    const info = this.markSpec(mark.type.name);
     const value = open ? info.open : info.close;
     return typeof value === "string" ? value : value(this, mark, parent, index);
-  }
-
-  // :: (string) → { leading: ?string, trailing: ?string }
-  // Get leading and trailing whitespace from a string. Values of
-  // leading or trailing property of the return object will be undefined
-  // if there is no match.
-  getEnclosingWhitespace(text) {
-    return {
-      leading: (text.match(/^(\s+)/) || [])[0],
-      trailing: (text.match(/(\s+)$/) || [])[0],
-    };
   }
 }

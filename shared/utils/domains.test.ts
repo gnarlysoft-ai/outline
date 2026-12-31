@@ -97,6 +97,91 @@ describe("#parseDomain", () => {
     });
   });
 
+  it("should strip userinfo before the hostname", () => {
+    expect(parseDomain("user:pass@example.com")).toMatchObject({
+      teamSubdomain: "",
+      host: "example.com",
+      custom: false,
+    });
+    expect(parseDomain("myteam.example.com@evil.com")).toMatchObject({
+      teamSubdomain: "",
+      host: "evil.com",
+      custom: true,
+    });
+    expect(parseDomain("https://myteam.example.com@evil.com")).toMatchObject({
+      teamSubdomain: "",
+      host: "evil.com",
+      custom: true,
+    });
+  });
+
+  it("should not read a host from after the end of the authority", () => {
+    for (const url of [
+      "https://evil.com?@example.com",
+      "https://evil.com#@example.com",
+      "https://evil.com\\@example.com",
+      "https://evil.com?email=user@example.com",
+    ]) {
+      expect(parseDomain(url)).toMatchObject({
+        teamSubdomain: "",
+        host: "evil.com",
+        custom: true,
+      });
+    }
+  });
+
+  it("should remove a fragment directly after the host", () => {
+    expect(parseDomain("https://example.com#top")).toMatchObject({
+      teamSubdomain: "",
+      host: "example.com",
+      custom: false,
+    });
+  });
+
+  it("should treat a host that only contains the base domain as custom", () => {
+    expect(parseDomain("myteam.example.com.evil.com")).toMatchObject({
+      teamSubdomain: "",
+      host: "myteam.example.com.evil.com",
+      custom: true,
+    });
+    expect(parseDomain("https://example.com.evil.com/path")).toMatchObject({
+      teamSubdomain: "",
+      host: "example.com.evil.com",
+      custom: true,
+    });
+    expect(parseDomain("notexample.com")).toMatchObject({
+      teamSubdomain: "",
+      host: "notexample.com",
+      custom: true,
+    });
+  });
+
+  it("should normalize the case of the host", () => {
+    expect(parseDomain("MyTeam.Example.Com")).toMatchObject({
+      teamSubdomain: "myteam",
+      host: "myteam.example.com",
+      custom: false,
+    });
+    expect(parseDomain("HTTPS://WWW.EXAMPLE.COM")).toMatchObject({
+      teamSubdomain: "",
+      host: "www.example.com",
+      custom: false,
+    });
+  });
+
+  it("should remove a trailing root label", () => {
+    expect(parseDomain("myteam.example.com.")).toMatchObject({
+      teamSubdomain: "myteam",
+      host: "myteam.example.com",
+      custom: false,
+    });
+    expect(parseDomain("example.com.")).toMatchObject({
+      teamSubdomain: "",
+      host: "example.com",
+      custom: false,
+    });
+  });
+
   it("should recognize include private domains like blogspot.com as custom", () => {
     expect(parseDomain("foo.blogspot.com")).toMatchObject({
       teamSubdomain: "",

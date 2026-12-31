@@ -1,20 +1,46 @@
 import type { LocationDescriptor } from "history";
 import * as React from "react";
 import styled, { useTheme, css } from "styled-components";
-import breakpoint from "styled-components-breakpoint";
-import EventBoundary from "@shared/components/EventBoundary";
+import { breakpoint } from "@shared/styles/breakpoint";
 import { ellipsis, hover, s } from "@shared/styles";
 import { isMobile } from "@shared/utils/browser";
-import NudeButton from "~/components/NudeButton";
 import { UnreadBadge } from "~/components/UnreadBadge";
 import useClickIntent from "~/hooks/useClickIntent";
 import { undraggableOnDesktop } from "~/styles";
 import Disclosure from "./Disclosure";
 import type { Props as NavLinkProps } from "./NavLink";
 import NavLink from "./NavLink";
-import type { ActionWithChildren } from "~/types";
+import {
+  SidebarActions,
+  hoveredOrMenuOpen,
+  revealActionsOnHover,
+} from "./SidebarActions";
+import type { ActionFactory, ActionWithChildren } from "~/types";
 import { ContextMenu } from "~/components/Menu/ContextMenu";
 import { useTranslation } from "react-i18next";
+import { stopPropagation } from "~/utils/events";
+
+/**
+ * Returns the inline-start offset in pixels of a sidebar row's content at the
+ * given nesting depth.
+ *
+ * @param depth The nesting depth of the row, 0-based.
+ * @returns the offset in pixels.
+ */
+export function indentForDepth(depth: number): number {
+  return depth * 16 + 12;
+}
+
+/**
+ * Returns the nesting depth of the children of a sidebar row. A row at depth 0
+ * shows an icon, so its children skip a level to start beyond the icon.
+ *
+ * @param depth The nesting depth of the row, 0-based.
+ * @returns the nesting depth of the children.
+ */
+export function childDepthFor(depth: number): number {
+  return depth === 0 ? 2 : depth + 1;
+}
 
 /**
  * Props for the SidebarLink component.
@@ -25,10 +51,12 @@ type Props = Omit<NavLinkProps, "to"> & {
   to?: LocationDescriptor;
   /** Ref callback to access the underlying HTML element */
   innerRef?: (ref: HTMLElement | null | undefined) => void;
+  /** Ref to the rendered link element */
+  ref?: React.Ref<HTMLAnchorElement>;
   /** Callback fired when the link is clicked */
   onClick?: React.MouseEventHandler<HTMLAnchorElement>;
   /** Callback when we expect the user to click on the link. Used for prefetching data. */
-  onClickIntent?: React.MouseEventHandler<HTMLElement>;
+  onClickIntent?: () => void;
   /** Callback fired when the disclosure icon is clicked */
   onDisclosureClick?: React.MouseEventHandler<HTMLElement>;
   /** Icon to display on the left side of the link */
@@ -58,59 +86,53 @@ type Props = Omit<NavLinkProps, "to"> & {
   /** Whether to automatically scroll this link into view if needed */
   scrollIntoViewIfNeeded?: boolean;
   /** Optional context menu action to display */
-  contextAction?: ActionWithChildren;
+  contextAction?: ActionWithChildren | ActionFactory;
 };
 
 const activeDropStyle = {
   fontWeight: 600,
 };
 
-const preventDefault = (ev: React.MouseEvent) => {
-  ev.preventDefault();
-  ev.stopPropagation();
-};
-
-function SidebarLink(
-  {
-    icon,
-    onClick,
-    onClickIntent,
-    to,
-    label,
-    active,
-    isActiveDrop,
-    isDraft,
-    menu,
-    $showActions,
-    exact,
-    href,
-    depth,
-    className,
-    expanded,
-    onDisclosureClick,
-    disabled,
-    unreadBadge,
-    contextAction,
-    ellipsis = true,
-    ...rest
-  }: Props,
-  ref: React.RefObject<HTMLAnchorElement>
-) {
+function SidebarLink({
+  icon,
+  onClick,
+  onClickIntent,
+  to,
+  label,
+  active,
+  isActiveDrop,
+  isDraft,
+  menu,
+  $showActions,
+  exact,
+  href,
+  depth,
+  className,
+  expanded,
+  onDisclosureClick,
+  disabled,
+  unreadBadge,
+  contextAction,
+  ellipsis = true,
+  ref,
+  ...rest
+}: Props) {
   const hasDisclosure = expanded !== undefined;
   const { t } = useTranslation();
   const theme = useTheme();
+  const [isInteractive, setIsInteractive] = React.useState(false);
   const { handleMouseEnter, handleMouseLeave } = useClickIntent(onClickIntent);
   const style = React.useMemo(
     () => ({
-      paddingLeft: `${(depth || 0) * 16 + (icon ? -8 : 12)}px`,
-      paddingRight: unreadBadge ? "32px" : undefined,
+      paddingInlineStart: `${indentForDepth(depth || 0) - (icon ? 20 : 0)}px`,
+      paddingInlineEnd: unreadBadge ? "32px" : undefined,
     }),
     [depth, icon, unreadBadge]
   );
 
   const unreadStyle = React.useMemo(
     () => ({
-      right: -20,
+      insetInlineEnd: -20,
     }),
     []
   );
@@ -130,7 +152,7 @@ function SidebarLink(
         onClick(ev);
       }
     },
-    [onClick, disabled, expanded]
+    [onClick, disabled]
   );
 
   const handleDisclosureClick = React.useCallback(
@@ -145,10 +167,73 @@ function SidebarLink(
     [onDisclosureClick, hasDisclosure]
   );
 
+  const handleFocusCapture = (event: React.FocusEvent<HTMLElement>) => {
+    if (event.target === event.currentTarget) {
+      setIsInteractive(true);
+    }
+  };
+
   const DisclosureComponent = icon ? HiddenDisclosure : Disclosure;
+
+  const content = (
+    <Content>
+      {hasDisclosure && (
+        <DisclosureComponent
+          expanded={expanded}
+          onClick={handleDisclosureClick}
+          // Keep the parent NavLink from navigating or toggling.
+          onMouseDown={stopPropagation}
+          tabIndex={-1}
+        />
+      )}
+      {icon && <IconWrapper aria-hidden>{icon}</IconWrapper>}
+      <Label $ellipsis={ellipsis}>{label}</Label>
+      {unreadBadge && <UnreadBadge style={unreadStyle} />}
+    </Content>
+  );
+
+  const innerContent = (
+    <>
+      {isInteractive ? (
+        <ContextMenu action={contextAction} ariaLabel={t("Link options")}>
+          {content}
+        </ContextMenu>
+      ) : (
+        content
+      )}
+      {(isInteractive || $showActions) && menu && (
+        <SidebarActions $showActions={$showActions}>{menu}</SidebarActions>
+      )}
+    </>
+  );
+
+  if (!to) {
+    return (
+      <Link
+        as={href ? "a" : "button"}
+        $isActiveDrop={isActiveDrop}
+        $isDraft={isDraft}
+        $disabled={disabled}
+        style={active ? activeStyle : style}
+        onClick={handleClick}
+        onMouseEnter={handleMouseEnter}
+        onPointerEnter={() => setIsInteractive(true)}
+        onFocusCapture={handleFocusCapture}
+        onMouseLeave={handleMouseLeave}
+        onDragEnter={handleMouseEnter}
+        href={href}
+        className={className}
+        ref={ref}
+        {...rest}
+      >
+        {innerContent}
+      </Link>
+    );
+  }
 
   return (
     <Link
+      as={NavLink}
       $isActiveDrop={isActiveDrop}
       $isDraft={isDraft}
       $disabled={disabled}
@@ -157,40 +242,25 @@ function SidebarLink(
       onClick={handleClick}
       onActiveClick={handleDisclosureClick}
       onMouseEnter={handleMouseEnter}
+      onPointerEnter={() => setIsInteractive(true)}
+      onFocusCapture={handleFocusCapture}
       onMouseLeave={handleMouseLeave}
       onDragEnter={handleMouseEnter}
-      // @ts-expect-error exact does not exist on div
       exact={exact !== false}
-      to={to}
-      as={to ? undefined : href ? "a" : "div"}
+      to={to!}
       href={href}
       className={className}
       ref={ref}
       {...rest}
     >
-      <ContextMenu action={contextAction} ariaLabel={t("Link options")}>
-        <Content>
-          {hasDisclosure && (
-            <DisclosureComponent
-              expanded={expanded}
-              onClick={preventDefault}
-              onPointerDown={handleDisclosureClick}
-              tabIndex={-1}
-            />
-          )}
-          {icon && <IconWrapper>{icon}</IconWrapper>}
-          <Label $ellipsis={ellipsis}>{label}</Label>
-          {unreadBadge && <UnreadBadge style={unreadStyle} />}
-        </Content>
-      </ContextMenu>
-      {menu && <Actions $showActions={$showActions}>{menu}</Actions>}
+      {innerContent}
     </Link>
   );
 }
 
 // accounts for whitespace around icon
 export const IconWrapper = styled.span`
-  margin-left: -4px;
+  margin-inline-start: -4px;
   height: 24px;
   overflow: hidden;
   flex-shrink: 0;
@@ -205,57 +275,35 @@ const Content = styled.span`
   min-width: 0;
 `;
 
-const Actions = styled(EventBoundary)<{ $showActions?: boolean }>`
-  display: inline-flex;
-  visibility: ${(props) => (props.$showActions ? "visible" : "hidden")};
-  position: absolute;
-  top: 3px;
-  right: 4px;
-  gap: 4px;
-  color: ${s("textTertiary")};
-  transition: opacity 50ms;
-  height: 24px;
-  background: var(--background);
-
-  svg {
-    color: ${s("textSecondary")};
-    fill: currentColor;
-    opacity: 0.5;
-  }
-
-  &:hover {
-    visibility: visible;
-
-    svg {
-      opacity: 0.75;
-    }
-  }
-`;
-
+// Stays over the icon while invisible so that a tap on the icon toggles, even
+// on touch devices where there is no hover to reveal it first.
 const HiddenDisclosure = styled(Disclosure)`
-  position: inherit;
-  left: initial;
-  display: none;
-  margin-left: -2px;
-  margin-right: 6px;
+  inset-inline-start: initial;
+  opacity: 0;
+  margin-inline-start: -2px;
 `;
 
-const Link = styled(NavLink)<{
+const Link = styled.a<{
   $isActiveDrop?: boolean;
   $isDraft?: boolean;
   $disabled?: boolean;
 }>`
-  &:hover,
-  &:active,
-  &:has([data-state="open"]) {
+  ${hoveredOrMenuOpen} {
     --background: ${s("sidebarHoverBackground")};
   }
 
-  &[aria-current="page"] ${Actions} {
+  &[aria-current="page"] ${SidebarActions} {
     --background: ${s("sidebarActiveBackground")};
   }
 
-  ${(props) => props.$isActiveDrop && `--background: ${props.theme.slateDark};`}
+  ${(props) =>
+    props.$isActiveDrop &&
+    css`
+      &,
+      ${hoveredOrMenuOpen} {
+        --background: ${props.theme.slateDark};
+      }
+    `}
 
   display: flex;
   position: relative;
@@ -266,13 +314,14 @@ const Link = styled(NavLink)<{
   min-height: 30px;
   user-select: none;
   white-space: nowrap;
-  margin-top: 1px;
   background: var(--background);
   color: ${(props) =>
     props.$isActiveDrop ? props.theme.white : props.theme.sidebarText};
   font-size: 16px;
   cursor: var(--pointer);
   overflow: hidden;
+  border: 0;
+  width: 100%;
   ${undraggableOnDesktop()}
 
   ${(props) =>
@@ -288,10 +337,7 @@ const Link = styled(NavLink)<{
       &:after {
         content: "";
         position: absolute;
-        top: 0;
-        left: 0;
-        right: 0;
-        bottom: 0;
+        inset: 0;
         pointer-events: none;
         border-radius: 4px;
         border: 1.5px dashed ${props.theme.sidebarDraftBorder};
@@ -303,45 +349,29 @@ const Link = styled(NavLink)<{
     transition: fill 50ms;
   }
 
-  &: ${hover} {
+  &: ${hover},
+  &:has([data-state="open"]) {
     ${HiddenDisclosure} {
-      display: block;
+      opacity: 1;
     }
     ${HiddenDisclosure} + ${IconWrapper} {
       visibility: hidden;
       opacity: 0;
-      width: 0;
     }
   }
 
   ${breakpoint("tablet")`
-    padding: 3px 8px 3px 12px;
+    padding-block: 3px;
+    padding-inline: 12px 8px;
     font-size: 14px;
   `}
 
+  ${revealActionsOnHover}
+
   @media (hover: hover) {
-    &:hover ${Actions}, &:active ${Actions} {
-      visibility: visible;
-
-      svg {
-        opacity: 0.75;
-      }
-    }
-
-    &:hover {
+    ${hoveredOrMenuOpen} {
       color: ${(props) =>
         props.$isActiveDrop ? props.theme.white : props.theme.text};
-    }
-  }
-
-  & ${Actions} {
-    ${NudeButton} {
-      background: transparent;
-
-      &:hover,
-      &[aria-expanded="true"] {
-        background: ${s("sidebarControlHoverBackground")};
-      }
     }
   }
 `;
@@ -350,8 +380,10 @@ const Label = styled.div<{ $ellipsis: boolean }>`
   position: relative;
   width: 100%;
   line-height: 24px;
-  margin-left: 2px;
+  margin-inline-start: 2px;
   min-width: 0;
+  text-align: start;
+
   ${(props) => props.$ellipsis && ellipsis()}
 
   * {
@@ -359,4 +391,4 @@ const Label = styled.div<{ $ellipsis: boolean }>`
   }
 `;
 
-export default React.forwardRef<HTMLAnchorElement, Props>(SidebarLink);
+export default SidebarLink;

@@ -1,14 +1,13 @@
 import { DocumentIcon, ShapesIcon } from "outline-icons";
-import cloneDeep from "lodash/cloneDeep";
+import { cloneDeep } from "es-toolkit/compat";
 import { observer } from "mobx-react";
-import { useCallback, useMemo } from "react";
+import { useCallback, useEffect, useMemo } from "react";
 import { useTranslation } from "react-i18next";
 import Icon from "@shared/components/Icon";
 import type { MenuItem } from "@shared/editor/types";
 import { ProsemirrorHelper } from "@shared/utils/ProsemirrorHelper";
 import { TextHelper } from "@shared/utils/TextHelper";
 import useCurrentUser from "~/hooks/useCurrentUser";
-import useDictionary from "~/hooks/useDictionary";
 import useStores from "~/hooks/useStores";
 import getMenuItems from "../menus/block";
 import { useEditor } from "./EditorContext";
@@ -19,8 +18,10 @@ import SuggestionsMenuItem from "./SuggestionsMenuItem";
 /**
  * Hook that returns a template menu item with children for inserting template
  * content into the editor, or undefined if no templates are available.
+ *
+ * @param isActive whether the block menu is open, templates load when it is.
  */
-function useTemplateMenuItem(): MenuItem | undefined {
+function useTemplateMenuItem(isActive: boolean): MenuItem | undefined {
   const { t } = useTranslation();
   const user = useCurrentUser({ rejectOnEmpty: false });
   const { documents, templates: templatesStore } = useStores();
@@ -29,13 +30,19 @@ function useTemplateMenuItem(): MenuItem | undefined {
   const document = documentId ? documents.get(documentId) : undefined;
   const collectionId = document?.collectionId;
 
+  useEffect(() => {
+    if (isActive && user) {
+      void templatesStore.fetchAll.ifNeeded();
+    }
+  }, [isActive, user, templatesStore]);
+
   return useMemo(() => {
     if (!user) {
       return undefined;
     }
 
-    const allTemplates = templatesStore.orderedData.filter(
-      (template) => template.isActive
+    const allTemplates = templatesStore.published.filter(
+      (template) => !!template.data
     );
     const hasTemplates = allTemplates.some(
       (template) =>
@@ -48,10 +55,7 @@ function useTemplateMenuItem(): MenuItem | undefined {
 
     const toMenuItem = (template: (typeof allTemplates)[0]): MenuItem => ({
       name: "noop",
-      title: TextHelper.replaceTemplateVariables(
-        template.titleWithDefault,
-        user
-      ),
+      title: TextHelper.replaceTemplateVariables(template.displayTitle, user),
       icon: template.icon ? (
         <Icon
           value={template.icon}
@@ -61,7 +65,7 @@ function useTemplateMenuItem(): MenuItem | undefined {
       ) : (
         <DocumentIcon />
       ),
-      keywords: template.titleWithDefault,
+      keywords: template.displayTitle,
       onClick: () => {
         const data = cloneDeep(template.data);
         ProsemirrorHelper.replaceTemplateVariables(data, user);
@@ -101,28 +105,28 @@ function useTemplateMenuItem(): MenuItem | undefined {
       keywords: "template",
       children,
     } satisfies MenuItem;
-  }, [user, templatesStore.orderedData, collectionId, editor, t]);
+  }, [user, templatesStore.published, collectionId, editor, t]);
 }
 
 type Props = Omit<SuggestionsMenuProps, "renderMenuItem" | "items"> &
   Required<Pick<SuggestionsMenuProps, "embeds">>;
 
 function BlockMenu(props: Props) {
-  const dictionary = useDictionary();
+  const { t } = useTranslation();
   const { elementRef } = useEditor();
-  const templateMenuItem = useTemplateMenuItem();
+  const templateMenuItem = useTemplateMenuItem(props.isActive);
 
   const items = useMemo(() => {
-    const baseItems = getMenuItems(dictionary, elementRef);
+    const baseItems = getMenuItems(t, elementRef);
 
     if (!templateMenuItem) {
       return baseItems;
     }
 
     return [...baseItems, { name: "separator" } as MenuItem, templateMenuItem];
-  }, [dictionary, elementRef, templateMenuItem]);
+  }, [t, elementRef, templateMenuItem]);
 
-  const renderMenuItem = useCallback(
+  const renderMenuItem = useCallback<SuggestionsMenuProps["renderMenuItem"]>(
     (item, _index, options) => (
       <SuggestionsMenuItem
         {...options}
